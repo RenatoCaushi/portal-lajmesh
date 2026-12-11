@@ -13,7 +13,9 @@ Konfigurimi (Render -> Environment):
   AUTOPILOT_PER_HERE  sa artikuj për çdo ekzekutim (parazgjedhja: 2)
   AUTOPILOT        vendos "0" për ta ndalur autopilotin
 """
+import base64
 import calendar
+import io
 import json
 import logging
 import os
@@ -27,6 +29,7 @@ from html.parser import HTMLParser
 
 import feedparser
 import requests
+from PIL import Image
 from django.core.cache import caches
 from django.db import close_old_connections
 from django.utils.html import escape
@@ -178,13 +181,91 @@ def _lexo_faqen(url):
         return "", ""
 
 
+# ---------------------------------------------------------------- Fotot
+
+FJALE_LOGO = ("logo", "default", "placeholder", "favicon", "no-image", "noimage", "fallback")
+MAX_FOTO = 4
+
+
+def _foto_kandidate(lajm, og_image, te_gjitha):
+    """Foto e lajmit + fotot e të njëjtit lajm nga mediat e tjera."""
+    kandidate = [lajm["foto"], og_image]
+    fjalet = _fjalet(lajm["titulli"])
+    for tjeter in te_gjitha:
+        if tjeter["burimi"] == lajm["burimi"] or not tjeter["foto"]:
+            continue
+        te_tjerat = _fjalet(tjeter["titulli"])
+        if fjalet and te_tjerat and len(fjalet & te_tjerat) / len(fjalet | te_tjerat) >= 0.3:
+            kandidate.append(tjeter["foto"])
+
+    # Fotot që përdoren nga shumë lajme të të njëjtit burim janë foto standarde (logo)
+    numri = {}
+    for l in te_gjitha:
+        if l["foto"]:
+            numri[l["foto"]] = numri.get(l["foto"], 0) + 1
+
+    rezultati = []
+    for url in kandidate:
+        if (url and url.startswith("http") and url not in rezultati
+                and not any(f in url.lower() for f in FJALE_LOGO)
+                and numri.get(url, 0) < 3):
+            rezultati.append(url)
+    return rezultati[:MAX_FOTO]
+
+
+def _shkarko_foto(url):
+    """Shkarkon foton dhe e zvogëlon (për Gemini). Kthen base64 JPEG ose None."""
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+        resp.raise_for_status()
+        img = Image.open(io.BytesIO(resp.content))
+        if img.width < 400 or img.height < 220:
+            return None  # shumë e vogël: zakonisht ikonë ose logo
+        img = img.convert("RGB")
+        img.thumbnail((640, 640))
+        buf = io.BytesIO()
+        img.save(buf, "JPEG", quality=80)
+        return base64.b64encode(buf.getvalue()).decode()
+    except Exception as e:
+        logger.info("Foto nuk u shkarkua %s: %s", url, e)
+        return None
+
+
+def _foto_nga_wikimedia(kerkimi):
+    """Foto e lirë (Wikimedia Commons) për subjektin kryesor të lajmit."""
+    if not kerkimi:
+        return ""
+    try:
+        resp = requests.get(
+            "https://commons.wikimedia.org/w/api.php",
+            params={
+                "action": "query", "format": "json", "generator": "search",
+                "gsrsearch": f"{kerkimi} filetype:bitmap", "gsrnamespace": 6, "gsrlimit": 8,
+                "prop": "imageinfo", "iiprop": "url|mime|size", "iiurlwidth": 1200,
+            },
+            headers={"User-Agent": "KonfidencialeNewsBot/1.0 (https://konfidenciale.onrender.com)"},
+            timeout=TIMEOUT,
+        )
+        faqet = sorted(resp.json().get("query", {}).get("pages", {}).values(), key=lambda p: p.get("index", 99))
+        for faqe in faqet:
+            info = (faqe.get("imageinfo") or [{}])[0]
+            emri = faqe.get("title", "").lower()
+            if (info.get("mime") == "image/jpeg" and info.get("width", 0) >= 600
+                    and not any(f in emri for f in ("logo", "flag", "map", "coat", "seal"))):
+                return info.get("thumburl") or info.get("url", "")
+    except Exception as e:
+        logger.info("Wikimedia dështoi për '%s': %s", kerkimi, e)
+    return ""
+
+
 # ---------------------------------------------------------------- Gemini
 
 class GeminiLimit(Exception):
     """Kufiri falas i Gemini u arrit (429): ndalo deri herën tjetër."""
 
 
-def _shkruaj_me_gemini(lajm, teksti, kategorite, konfig):
+def _shkruaj_me_gemini(lajm, teksti, kategorite, konfig, fotot=()):
+    """fotot: lista e fotove (base64) që Gemini i kontrollon për logo."""
     prompt = f"""Je gazetar i portalit shqiptar "Konfidenciale News".
 Shkruaj një artikull lajmi në gjuhën shqipe bazuar VETËM në faktet e materialit më poshtë.
 
@@ -197,13 +278,23 @@ Rregullat:
 - 4 deri në 6 paragrafë.
 - Zgjidh kategorinë më të përshtatshme nga lista.
 
+FOTOT: janë bashkëngjitur {len(fotot)} foto, të numëruara 1 deri {len(fotot)} sipas radhës.
+Te "foto" vendos numrin e fotos më të mirë për këtë lajm që NUK ka asnjë logo,
+watermark, emër televizioni/portali, shirit me tekst, titull të shkruar mbi foto
+apo kolazh. Nëse asnjë foto nuk i plotëson këto kushte, vendos 0.
+Te "foto_kerkim" shkruaj 2-4 fjalë në anglisht për të kërkuar një foto të
+subjektit kryesor (p.sh. emri i personit, ose "Tirana protest").
+
 Titulli origjinal: {lajm["titulli"]}
 
 Materiali:
 {teksti}
 """
+    pjeset_hyrese = [{"text": prompt}] + [
+        {"inlineData": {"mimeType": "image/jpeg", "data": f}} for f in fotot
+    ]
     trupi = {
-        "contents": [{"parts": [{"text": prompt}]}],
+        "contents": [{"parts": pjeset_hyrese}],
         "generationConfig": {
             "temperature": 0.5,
             "responseMimeType": "application/json",
@@ -213,8 +304,10 @@ Materiali:
                     "titulli": {"type": "STRING"},
                     "paragrafet": {"type": "ARRAY", "items": {"type": "STRING"}},
                     "kategoria": {"type": "STRING", "enum": kategorite},
+                    "foto": {"type": "INTEGER"},
+                    "foto_kerkim": {"type": "STRING"},
                 },
-                "required": ["titulli", "paragrafet", "kategoria"],
+                "required": ["titulli", "paragrafet", "kategoria", "foto", "foto_kerkim"],
             },
         },
     }
@@ -232,7 +325,13 @@ Materiali:
     paragrafet = [p.strip() for p in rezultati.get("paragrafet", []) if p.strip()]
     if not rezultati.get("titulli") or len(paragrafet) < 2:
         raise ValueError("Gemini ktheu përgjigje të paplotë")
-    return rezultati["titulli"].strip()[:200], paragrafet, rezultati.get("kategoria")
+    return {
+        "titulli": rezultati["titulli"].strip()[:200],
+        "paragrafet": paragrafet,
+        "kategoria": rezultati.get("kategoria"),
+        "foto": int(rezultati.get("foto") or 0),
+        "foto_kerkim": (rezultati.get("foto_kerkim") or "").strip(),
+    }
 
 
 # ------------------------------------------------------------ Dublikatat
@@ -283,34 +382,49 @@ def _zgjidh_lajmet(lajmet, sa, titujt_e_pare):
     return zgjedhur  # kandidatë (më shumë se `sa`, në rast se disa dështojnë)
 
 
-def _publiko(lajm, konfig, kategorite_db):
+def _publiko(lajm, konfig, kategorite_db, te_gjitha):
     from .models import Artikull
 
-    teksti, og_image = "", ""
-    if len(lajm["teksti"]) < 600:
-        teksti, og_image = _lexo_faqen(lajm["linku"])
-    teksti = teksti if len(teksti) > len(lajm["teksti"]) else lajm["teksti"]
+    teksti_faqes, og_image = _lexo_faqen(lajm["linku"])
+    teksti = teksti_faqes if len(teksti_faqes) > len(lajm["teksti"]) else lajm["teksti"]
     if len(teksti) < 200:
         logger.info("Autopilot: teksti shumë i shkurtër, kalohet: %s", lajm["linku"])
         return None
 
-    emrat = list(kategorite_db.keys())
-    titulli, paragrafet, kategoria = _shkruaj_me_gemini(lajm, teksti, emrat, konfig)
+    # Fotot kandidate (pa ato me "logo" në emër), të shkarkuara për kontroll nga Gemini
+    urls, fotot = [], []
+    for url in _foto_kandidate(lajm, og_image, te_gjitha):
+        f = _shkarko_foto(url)
+        if f:
+            urls.append(url)
+            fotot.append(f)
 
-    permbajtja = "".join(f"<p>{escape(p)}</p>" for p in paragrafet)
+    emrat = list(kategorite_db.keys())
+    r = _shkruaj_me_gemini(lajm, teksti, emrat, konfig, fotot)
+
+    # Foto pa logo: e zgjedhura nga Gemini, përndryshe nga Wikimedia, përndryshe pa foto
+    foto, kredit = "", ""
+    if 1 <= r["foto"] <= len(urls):
+        foto = urls[r["foto"] - 1]
+    else:
+        foto = _foto_nga_wikimedia(r["foto_kerkim"])
+        if foto:
+            kredit = " · Foto: Wikimedia Commons"
+
+    permbajtja = "".join(f"<p>{escape(p)}</p>" for p in r["paragrafet"])
     permbajtja += (
         f'<p><em>Burimi: <a href="{escape(lajm["linku"])}" target="_blank" '
-        f'rel="noopener nofollow">{escape(lajm["burimi"])}</a></em></p>'
+        f'rel="noopener nofollow">{escape(lajm["burimi"])}</a>{escape(kredit)}</em></p>'
     )
 
-    kat = kategorite_db.get(kategoria) or kategorite_db.get("Aktualitet") or next(iter(kategorite_db.values()))
+    kat = kategorite_db.get(r["kategoria"]) or kategorite_db.get("Aktualitet") or next(iter(kategorite_db.values()))
     return Artikull.objects.create(
-        titulli=titulli,
+        titulli=r["titulli"],
         permbajtja=permbajtja,
         kategoria=kat,
         burimi_emri=lajm["burimi"],
         burimi_url=lajm["linku"],
-        foto_jashtme=(lajm["foto"] or og_image or "")[:500],
+        foto_jashtme=foto if len(foto) <= 500 else "",
     )
 
 
@@ -328,14 +442,15 @@ def ekzekuto_autopilotin():
         return 0
 
     titujt_e_pare = cache.get(TITUJT_KEY) or []
-    kandidatet = _zgjidh_lajmet(_merr_nga_rss(), konfig["per_here"], titujt_e_pare)
+    te_gjitha = _merr_nga_rss()
+    kandidatet = _zgjidh_lajmet(te_gjitha, konfig["per_here"], titujt_e_pare)
 
     publikuar = 0
     for lajm in kandidatet:
         if publikuar >= konfig["per_here"]:
             break
         try:
-            if _publiko(lajm, konfig, kategorite_db):
+            if _publiko(lajm, konfig, kategorite_db, te_gjitha):
                 publikuar += 1
                 titujt_e_pare.append(list(_fjalet(lajm["titulli"])))
         except GeminiLimit as e:
