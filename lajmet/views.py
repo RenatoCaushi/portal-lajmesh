@@ -11,6 +11,7 @@ from django.urls import reverse
 from django.utils import timezone
 from .models import Artikull, Kategoria, Koment, Reklama, Tag
 from .youtube import merr_videot_e_fundit
+from .lajme_automatike import merr_lajmet_automatike
 
 
 def faqja_kryesore(request):
@@ -71,6 +72,12 @@ def faqja_kryesore(request):
         'kategoria_zgjedhur': kategoria_id,
         'youtube_videot': merr_videot_e_fundit(3),
         'me_te_lexuarat': me_te_lexuarat,
+        # Lajme nga mediat e tjera: vetëm në faqen kryesore, faqja 1
+        'lajme_mediat': (
+            merr_lajmet_automatike(12)
+            if not kerko and not kategoria_id and lajmet.number == 1
+            else []
+        ),
     }
     return render(request, 'lajmet/index.html', context)
 
