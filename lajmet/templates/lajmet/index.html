@@ -205,27 +205,4 @@
     </nav>
     {% endif %}
 
-    <!-- LAJME AUTOMATIKE NGA MEDIAT SHQIPTARE (RSS) -->
-    {% if lajme_mediat %}
-    <div class="my-5 p-4 bg-light rounded shadow-sm">
-        <h2 class="mb-4 border-bottom pb-2">
-            <i class="bi bi-newspaper me-2"></i>Nga Mediat Shqiptare
-        </h2>
-        <div class="row">
-            {% for lajm in lajme_mediat %}
-            <div class="col-md-6 mb-3">
-                <a href="{{ lajm.linku }}" target="_blank" rel="noopener noreferrer nofollow"
-                   class="d-block h-100 p-3 bg-white rounded border text-decoration-none text-dark">
-                    <span class="badge bg-dark mb-2">{{ lajm.burimi }}</span>
-                    {% if lajm.data %}
-                        <small class="text-muted ms-1"><i class="bi bi-clock me-1"></i>{{ lajm.data|timesince }} më parë</small>
-                    {% endif %}
-                    <div class="fw-semibold lh-sm">{{ lajm.titulli }}</div>
-                </a>
-            </div>
-            {% endfor %}
-        </div>
-    </div>
-    {% endif %}
-
 {% endblock %}

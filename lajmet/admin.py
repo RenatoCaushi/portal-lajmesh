@@ -53,8 +53,8 @@ class ArtikullAdminForm(forms.ModelForm):
 @admin.register(Artikull)
 class ArtikullAdmin(admin.ModelAdmin):
     form = ArtikullAdminForm
-    list_display = ('titulli', 'kategoria', 'data_publikimit', 'eshte_premium')
-    list_filter = ('kategoria', 'tagjet', 'eshte_premium', 'data_publikimit')
+    list_display = ('titulli', 'kategoria', 'data_publikimit', 'burimi_emri', 'eshte_premium')
+    list_filter = ('kategoria', 'burimi_emri', 'tagjet', 'eshte_premium', 'data_publikimit')
     search_fields = ('titulli', 'permbajtja')
     ordering = ('-data_publikimit',)
     prepopulated_fields = {'slug': ('titulli',)}

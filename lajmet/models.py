@@ -120,6 +120,20 @@ class Artikull(models.Model):
         verbose_name="Numri i leximeve",
     )
 
+    # Fushat e autopilotit (bosh për artikujt e shkruar me dorë)
+    burimi_emri = models.CharField(
+        max_length=100, blank=True, default="",
+        verbose_name="Burimi (autopilot)",
+    )
+    burimi_url = models.URLField(
+        max_length=500, blank=True, null=True, unique=True,
+        verbose_name="Linku i burimit (autopilot)",
+    )
+    foto_jashtme = models.URLField(
+        max_length=500, blank=True, default="",
+        verbose_name="Foto nga burimi (autopilot)",
+    )
+
     class Meta:
         verbose_name_plural = "Artikujt"
         ordering = ['-data_publikimit']
@@ -136,6 +150,8 @@ class Artikull(models.Model):
             return self.foto_media.skedari.url
         if self.foto:
             return self.foto.url
+        if self.foto_jashtme:
+            return self.foto_jashtme
         return None
 
     @property

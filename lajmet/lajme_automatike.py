@@ -1,23 +1,35 @@
 """
-Lajme automatike nga mediat shqiptare (RSS).
+AUTOPILOT: lajme automatike nga mediat shqiptare.
 
-Shfaqet vetëm titulli, burimi dhe linku drejt artikullit origjinal
-(nuk kopjohet përmbajtja e artikujve të të tjerëve).
+Çdo 10 minuta (thirret nga cron-job.org te /lajme-automatike/rifresko/):
+  1. lexon RSS-të e mediave,
+  2. zgjedh disa lajme të reja (nga burime të ndryshme, pa dublikata),
+  3. Gemini e rishkruan çdo lajm me fjalët e veta në shqip,
+  4. publikohet si Artikull me foto, kategori dhe "Burimi: ...".
 
-Funksionon si youtube.py: rezultati ruhet në cache. Kur kalojnë
-RIFRESKO_SEKONDA, lajmet rifreskohen në sfond, ndërkohë vizitorët
-shohin listën e mëparshme, kështu faqja nuk ngadalësohet kurrë.
+Konfigurimi (Render -> Environment):
+  GEMINI_API_KEY   çelësi falas nga https://aistudio.google.com/apikey  (i detyrueshëm)
+  GEMINI_MODEL     modeli (parazgjedhja: gemini-flash-latest)
+  AUTOPILOT_PER_HERE  sa artikuj për çdo ekzekutim (parazgjedhja: 2)
+  AUTOPILOT        vendos "0" për ta ndalur autopilotin
 """
 import calendar
+import json
 import logging
+import os
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone as dt_timezone
+from datetime import datetime, timedelta, timezone as dt_timezone
+from html import unescape
+from html.parser import HTMLParser
 
 import feedparser
 import requests
 from django.core.cache import caches
+from django.db import close_old_connections
+from django.utils.html import escape
 
 cache = caches["lajme"]  # cache në skedar, e përbashkët për të gjitha proceset
 logger = logging.getLogger(__name__)
@@ -44,19 +56,48 @@ BURIMET = [
     ("Kallxo", "https://kallxo.com/feed/"),
 ]
 
-CACHE_KEY = "lajme_automatike_v1"
-LOCK_KEY = "lajme_automatike_lock"
-RIFRESKO_SEKONDA = 10 * 60       # sa shpesh rifreskohen lajmet
-MIN_SEKONDA = 5 * 60             # linku i rifreskimit s'punon më shpesh se kaq
-CACHE_SEKONDA = 24 * 60 * 60     # sa gjatë mbahet lista e vjetër si rezervë
-TIMEOUT = 6                      # sekonda për çdo burim
-MAX_PER_BURIM = 3                # që një faqe e vetme të mos mbulojë seksionin
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+
+LOCK_KEY = "autopilot_lock"
+KOHA_KEY = "autopilot_koha_fundit"
+TITUJT_KEY = "autopilot_titujt_origjinal"
+MIN_SEKONDA = 5 * 60          # jo më shpesh se kaq (mbrojtje nga thirrjet e tepërta)
+MAX_ORE = 6                   # merren vetëm lajme të 6 orëve të fundit
+TIMEOUT = 8
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/130.0 Safari/537.36"
     )
 }
+
+
+def _konfig():
+    return {
+        "aktiv": os.environ.get("AUTOPILOT", "1") != "0",
+        "api_key": os.environ.get("GEMINI_API_KEY", "").strip(),
+        "model": os.environ.get("GEMINI_MODEL", "gemini-flash-latest").strip(),
+        "per_here": int(os.environ.get("AUTOPILOT_PER_HERE", "2") or 2),
+    }
+
+
+# ---------------------------------------------------------------- RSS
+
+def _teksti_pa_html(html):
+    teksti = re.sub(r"<[^>]+>", " ", html or "")
+    return re.sub(r"\s+", " ", unescape(teksti)).strip()
+
+
+def _foto_nga_entry(entry):
+    for m in entry.get("media_content", []) + entry.get("media_thumbnail", []):
+        if m.get("url"):
+            return m["url"]
+    for e in entry.get("enclosures", []):
+        if e.get("type", "").startswith("image") and e.get("href"):
+            return e["href"]
+    html = entry.get("summary", "") + "".join(c.get("value", "") for c in entry.get("content", []))
+    m = re.search(r'<img[^>]+src="(https?://[^"]+)"', html)
+    return m.group(1) if m else ""
 
 
 def _lexo_burimin(burimi):
@@ -73,85 +114,266 @@ def _lexo_burimin(burimi):
     for entry in feed.entries[:15]:
         titulli = (entry.get("title") or "").strip()
         linku = (entry.get("link") or "").strip()
-        if not titulli or not linku.startswith("http"):
-            continue
         koha = entry.get("published_parsed") or entry.get("updated_parsed")
-        data = (
-            datetime.fromtimestamp(calendar.timegm(koha), tz=dt_timezone.utc)
-            if koha else None
-        )
+        if not titulli or not linku.startswith("http") or not koha:
+            continue
         lajmet.append({
-            "titulli": titulli,
+            "titulli": unescape(titulli),
             "linku": linku,
             "burimi": emri,
-            "data": data,
+            "data": datetime.fromtimestamp(calendar.timegm(koha), tz=dt_timezone.utc),
+            "foto": _foto_nga_entry(entry),
+            "teksti": _teksti_pa_html(
+                "".join(c.get("value", "") for c in entry.get("content", []))
+                or entry.get("summary", "")
+            ),
         })
     return lajmet
 
 
-def _merr_te_gjitha():
+def _merr_nga_rss():
     with ThreadPoolExecutor(max_workers=8) as pool:
-        rezultatet = pool.map(_lexo_burimin, BURIMET)
-
-    te_gjitha, pare = [], set()
-    for lista in rezultatet:
-        for lajm in lista:
-            celesi = lajm["titulli"].lower()
-            if celesi in pare:
-                continue
-            pare.add(celesi)
-            te_gjitha.append(lajm)
-
-    min_data = datetime.min.replace(tzinfo=dt_timezone.utc)
-    te_gjitha.sort(key=lambda l: l["data"] or min_data, reverse=True)
-    return te_gjitha
+        return [lajm for lista in pool.map(_lexo_burimin, BURIMET) for lajm in lista]
 
 
-def _rifresko():
+# ------------------------------------------------- Faqja e artikullit origjinal
+
+class _LexuesFaqeje(HTMLParser):
+    """Nxjerr paragrafët <p> dhe og:image nga faqja e artikullit."""
+
+    def __init__(self):
+        super().__init__()
+        self.paragrafet, self.og_image = [], ""
+        self._ne_p, self._copa = 0, []
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "meta" and a.get("property") == "og:image" and not self.og_image:
+            self.og_image = a.get("content") or ""
+        if tag == "p":
+            self._ne_p += 1
+            self._copa = []
+
+    def handle_endtag(self, tag):
+        if tag == "p" and self._ne_p:
+            self._ne_p -= 1
+            p = re.sub(r"\s+", " ", "".join(self._copa)).strip()
+            if len(p) > 60:
+                self.paragrafet.append(p)
+
+    def handle_data(self, data):
+        if self._ne_p:
+            self._copa.append(data)
+
+
+def _lexo_faqen(url):
     try:
-        lajmet = _merr_te_gjitha()
-        if lajmet:
-            cache.set(CACHE_KEY, {"koha": time.time(), "lajmet": lajmet}, CACHE_SEKONDA)
+        resp = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+        resp.raise_for_status()
+        lexuesi = _LexuesFaqeje()
+        lexuesi.feed(resp.text)
+        return " ".join(lexuesi.paragrafet)[:8000], lexuesi.og_image
     except Exception as e:
-        logger.warning("Rifreskimi i lajmeve automatike dështoi: %s", e)
+        logger.warning("Faqja dështoi %s: %s", url, e)
+        return "", ""
+
+
+# ---------------------------------------------------------------- Gemini
+
+class GeminiLimit(Exception):
+    """Kufiri falas i Gemini u arrit (429): ndalo deri herën tjetër."""
+
+
+def _shkruaj_me_gemini(lajm, teksti, kategorite, konfig):
+    prompt = f"""Je gazetar i portalit shqiptar "Konfidenciale News".
+Shkruaj një artikull lajmi në gjuhën shqipe bazuar VETËM në faktet e materialit më poshtë.
+
+Rregullat:
+- Shkruaje me fjalët e tua: mos kopjo fjali nga materiali.
+- Mos shto asnjë fakt, emër, numër apo citim që nuk është në material.
+- Citimet e drejtpërdrejta të personave mund t'i ruash me thonjëza.
+- Ton neutral dhe profesional, pa opinione.
+- Titull i ri, tërheqës por i saktë (maksimumi 120 shkronja), pa clickbait.
+- 4 deri në 6 paragrafë.
+- Zgjidh kategorinë më të përshtatshme nga lista.
+
+Titulli origjinal: {lajm["titulli"]}
+
+Materiali:
+{teksti}
+"""
+    trupi = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.5,
+            "responseMimeType": "application/json",
+            "responseSchema": {
+                "type": "OBJECT",
+                "properties": {
+                    "titulli": {"type": "STRING"},
+                    "paragrafet": {"type": "ARRAY", "items": {"type": "STRING"}},
+                    "kategoria": {"type": "STRING", "enum": kategorite},
+                },
+                "required": ["titulli", "paragrafet", "kategoria"],
+            },
+        },
+    }
+    resp = requests.post(
+        GEMINI_URL.format(model=konfig["model"]),
+        headers={"x-goog-api-key": konfig["api_key"], "Content-Type": "application/json"},
+        json=trupi,
+        timeout=90,
+    )
+    if resp.status_code == 429:
+        raise GeminiLimit(resp.text[:200])
+    resp.raise_for_status()
+    pjeset = resp.json()["candidates"][0]["content"]["parts"]
+    rezultati = json.loads("".join(p.get("text", "") for p in pjeset))
+    paragrafet = [p.strip() for p in rezultati.get("paragrafet", []) if p.strip()]
+    if not rezultati.get("titulli") or len(paragrafet) < 2:
+        raise ValueError("Gemini ktheu përgjigje të paplotë")
+    return rezultati["titulli"].strip()[:200], paragrafet, rezultati.get("kategoria")
+
+
+# ------------------------------------------------------------ Dublikatat
+
+def _fjalet(titulli):
+    return {f for f in re.findall(r"\w+", titulli.lower()) if len(f) > 3}
+
+
+def _eshte_dublikate(titulli, titujt_e_pare):
+    fjalet = _fjalet(titulli)
+    if not fjalet:
+        return False
+    for te_pare in titujt_e_pare:
+        tjetra = set(te_pare)
+        if tjetra and len(fjalet & tjetra) / len(fjalet | tjetra) >= 0.45:
+            return True
+    return False
+
+
+# --------------------------------------------------------------- Autopiloti
+
+def _zgjidh_lajmet(lajmet, sa, titujt_e_pare):
+    from .models import Artikull
+
+    kufiri = datetime.now(dt_timezone.utc) - timedelta(hours=MAX_ORE)
+    te_reja = [l for l in lajmet if l["data"] >= kufiri]
+    te_reja.sort(key=lambda l: l["data"], reverse=True)
+
+    ekzistojne = set(
+        Artikull.objects.filter(burimi_url__in=[l["linku"] for l in te_reja])
+        .values_list("burimi_url", flat=True)
+    )
+
+    # Një për burim në çdo raund, që të ketë larmi burimesh
+    sipas_burimit = {}
+    for l in te_reja:
+        if l["linku"] not in ekzistojne:
+            sipas_burimit.setdefault(l["burimi"], []).append(l)
+
+    zgjedhur, raundi = [], 0
+    while len(zgjedhur) < sa * 3 and any(len(v) > raundi for v in sipas_burimit.values()):
+        for lista in sipas_burimit.values():
+            if len(lista) > raundi:
+                l = lista[raundi]
+                if not _eshte_dublikate(l["titulli"], titujt_e_pare + [list(_fjalet(z["titulli"])) for z in zgjedhur]):
+                    zgjedhur.append(l)
+        raundi += 1
+    return zgjedhur  # kandidatë (më shumë se `sa`, në rast se disa dështojnë)
+
+
+def _publiko(lajm, konfig, kategorite_db):
+    from .models import Artikull
+
+    teksti, og_image = "", ""
+    if len(lajm["teksti"]) < 600:
+        teksti, og_image = _lexo_faqen(lajm["linku"])
+    teksti = teksti if len(teksti) > len(lajm["teksti"]) else lajm["teksti"]
+    if len(teksti) < 200:
+        logger.info("Autopilot: teksti shumë i shkurtër, kalohet: %s", lajm["linku"])
+        return None
+
+    emrat = list(kategorite_db.keys())
+    titulli, paragrafet, kategoria = _shkruaj_me_gemini(lajm, teksti, emrat, konfig)
+
+    permbajtja = "".join(f"<p>{escape(p)}</p>" for p in paragrafet)
+    permbajtja += (
+        f'<p><em>Burimi: <a href="{escape(lajm["linku"])}" target="_blank" '
+        f'rel="noopener nofollow">{escape(lajm["burimi"])}</a></em></p>'
+    )
+
+    kat = kategorite_db.get(kategoria) or kategorite_db.get("Aktualitet") or next(iter(kategorite_db.values()))
+    return Artikull.objects.create(
+        titulli=titulli,
+        permbajtja=permbajtja,
+        kategoria=kat,
+        burimi_emri=lajm["burimi"],
+        burimi_url=lajm["linku"],
+        foto_jashtme=(lajm["foto"] or og_image or "")[:500],
+    )
+
+
+def ekzekuto_autopilotin():
+    """Një ekzekutim i plotë. Kthen numrin e artikujve të publikuar."""
+    from .models import Kategoria
+
+    konfig = _konfig()
+    if not konfig["aktiv"] or not konfig["api_key"]:
+        logger.warning("Autopilot joaktiv: mungon GEMINI_API_KEY ose AUTOPILOT=0")
+        return 0
+
+    kategorite_db = {k.emri: k for k in Kategoria.objects.all()}
+    if not kategorite_db:
+        return 0
+
+    titujt_e_pare = cache.get(TITUJT_KEY) or []
+    kandidatet = _zgjidh_lajmet(_merr_nga_rss(), konfig["per_here"], titujt_e_pare)
+
+    publikuar = 0
+    for lajm in kandidatet:
+        if publikuar >= konfig["per_here"]:
+            break
+        try:
+            if _publiko(lajm, konfig, kategorite_db):
+                publikuar += 1
+                titujt_e_pare.append(list(_fjalet(lajm["titulli"])))
+        except GeminiLimit as e:
+            logger.warning("Autopilot: kufiri i Gemini u arrit: %s", e)
+            break
+        except Exception as e:
+            logger.warning("Autopilot dështoi për %s: %s", lajm["linku"], e)
+
+    cache.set(TITUJT_KEY, titujt_e_pare[-300:], 24 * 60 * 60)
+    logger.info("Autopilot: u publikuan %s artikuj", publikuar)
+    return publikuar
+
+
+def _ne_sfond():
+    try:
+        ekzekuto_autopilotin()
+    except Exception as e:
+        logger.warning("Autopilot dështoi: %s", e)
     finally:
         cache.delete(LOCK_KEY)
+        close_old_connections()
 
 
-def rifresko_tani():
+def nis_autopilotin():
     """
-    Thirret nga linku /lajme-automatike/rifresko/ (nga cron-job.org çdo 10 min).
-    Kthen (u_rifreskua, numri_i_lajmeve).
+    Nis një ekzekutim në sfond (që cron-job.org të mos presë).
+    Kthen një tekst të shkurtër statusi.
     """
-    te_dhenat = cache.get(CACHE_KEY)
-    if te_dhenat and time.time() - te_dhenat["koha"] < MIN_SEKONDA:
-        return False, len(te_dhenat["lajmet"])
-    if not cache.add(LOCK_KEY, 1, 60):
-        return False, len(te_dhenat["lajmet"]) if te_dhenat else 0
-    _rifresko()
-    te_dhenat = cache.get(CACHE_KEY)
-    return True, len(te_dhenat["lajmet"]) if te_dhenat else 0
-
-
-def merr_lajmet_automatike(limit=12):
-    """Kthen lajmet më të fundit nga mediat, të ndara në mënyrë të barabartë."""
-    te_dhenat = cache.get(CACHE_KEY)
-
-    # Nuk ka lista (p.sh. pas një deploy-i) ose lista është e vjetër:
-    # rifreskoje në sfond që vizitori të mos presë asnjëherë.
-    if te_dhenat is None or time.time() - te_dhenat["koha"] > RIFRESKO_SEKONDA:
-        if cache.add(LOCK_KEY, 1, 60):
-            threading.Thread(target=_rifresko, daemon=True).start()
-
-    if te_dhenat is None:
-        return []  # seksioni shfaqet sapo të mbarojë marrja e parë
-
-    rezultati, numri = [], {}
-    for lajm in te_dhenat["lajmet"]:
-        if numri.get(lajm["burimi"], 0) >= MAX_PER_BURIM:
-            continue
-        numri[lajm["burimi"]] = numri.get(lajm["burimi"], 0) + 1
-        rezultati.append(lajm)
-        if len(rezultati) >= limit:
-            break
-    return rezultati
+    konfig = _konfig()
+    if not konfig["aktiv"]:
+        return "autopilot joaktiv (AUTOPILOT=0)"
+    if not konfig["api_key"]:
+        return "mungon GEMINI_API_KEY"
+    koha_fundit = cache.get(KOHA_KEY)
+    if koha_fundit and time.time() - koha_fundit < MIN_SEKONDA:
+        return "ok (u ekzekutua së fundmi)"
+    if not cache.add(LOCK_KEY, 1, 5 * 60):
+        return "ok (po punon)"
+    cache.set(KOHA_KEY, time.time(), 24 * 60 * 60)
+    threading.Thread(target=_ne_sfond, daemon=True).start()
+    return "ok (u nis)"
