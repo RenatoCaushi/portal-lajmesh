@@ -17,8 +17,9 @@ from datetime import datetime, timezone as dt_timezone
 
 import feedparser
 import requests
-from django.core.cache import cache
+from django.core.cache import caches
 
+cache = caches["lajme"]  # cache në skedar, e përbashkët për të gjitha proceset
 logger = logging.getLogger(__name__)
 
 # Burimet (të testuara: kanë RSS që funksionon). Shto/hiq sipas dëshirës.
@@ -45,7 +46,8 @@ BURIMET = [
 
 CACHE_KEY = "lajme_automatike_v1"
 LOCK_KEY = "lajme_automatike_lock"
-RIFRESKO_SEKONDA = 15 * 60       # sa shpesh rifreskohen lajmet
+RIFRESKO_SEKONDA = 10 * 60       # sa shpesh rifreskohen lajmet
+MIN_SEKONDA = 5 * 60             # linku i rifreskimit s'punon më shpesh se kaq
 CACHE_SEKONDA = 24 * 60 * 60     # sa gjatë mbahet lista e vjetër si rezervë
 TIMEOUT = 6                      # sekonda për çdo burim
 MAX_PER_BURIM = 3                # që një faqe e vetme të mos mbulojë seksionin
@@ -114,6 +116,21 @@ def _rifresko():
         logger.warning("Rifreskimi i lajmeve automatike dështoi: %s", e)
     finally:
         cache.delete(LOCK_KEY)
+
+
+def rifresko_tani():
+    """
+    Thirret nga linku /lajme-automatike/rifresko/ (nga cron-job.org çdo 10 min).
+    Kthen (u_rifreskua, numri_i_lajmeve).
+    """
+    te_dhenat = cache.get(CACHE_KEY)
+    if te_dhenat and time.time() - te_dhenat["koha"] < MIN_SEKONDA:
+        return False, len(te_dhenat["lajmet"])
+    if not cache.add(LOCK_KEY, 1, 60):
+        return False, len(te_dhenat["lajmet"]) if te_dhenat else 0
+    _rifresko()
+    te_dhenat = cache.get(CACHE_KEY)
+    return True, len(te_dhenat["lajmet"]) if te_dhenat else 0
 
 
 def merr_lajmet_automatike(limit=12):

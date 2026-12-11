@@ -258,3 +258,15 @@ LOGGING = {
         },
     },
 }
+# Cache: "default" në memorie; "lajme" në skedar, që lajmet automatike
+# të ndahen mes të gjithë proceseve të gunicorn.
+import tempfile
+CACHES = {
+    'default': {
+        'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+    },
+    'lajme': {
+        'BACKEND': 'django.core.cache.backends.filebased.FileBasedCache',
+        'LOCATION': os.path.join(tempfile.gettempdir(), 'konfidenciale_lajme'),
+    },
+}

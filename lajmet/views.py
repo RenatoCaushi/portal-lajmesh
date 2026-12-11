@@ -11,7 +11,7 @@ from django.urls import reverse
 from django.utils import timezone
 from .models import Artikull, Kategoria, Koment, Reklama, Tag
 from .youtube import merr_videot_e_fundit
-from .lajme_automatike import merr_lajmet_automatike
+from .lajme_automatike import merr_lajmet_automatike, rifresko_tani
 
 
 def faqja_kryesore(request):
@@ -80,6 +80,14 @@ def faqja_kryesore(request):
         ),
     }
     return render(request, 'lajmet/index.html', context)
+
+
+def rifresko_lajmet_automatike(request):
+    """Thirret çdo 10 minuta nga cron-job.org; mban edhe faqen zgjuar në Render."""
+    u_rifreskua, numri = rifresko_tani()
+    return HttpResponse(
+        f"ok rifreskuar={u_rifreskua} lajme={numri}", content_type="text/plain"
+    )
 
 
 def detajet_e_lajmit(request, slug):

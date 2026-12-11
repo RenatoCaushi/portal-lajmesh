@@ -16,6 +16,9 @@ urlpatterns = [
     
     # Rëndësishme: Shtohet KËTU para slug-ut
     path('sitemap.xml', views.sitemap_xml, name='sitemap_xml'),
+
+    # Rifreskimi automatik i lajmeve (thirret nga cron-job.org çdo 10 min)
+    path('lajme-automatike/rifresko/', views.rifresko_lajmet_automatike, name='rifresko_lajmet'),
     
     path('<slug:slug>/', views.detajet_e_lajmit, name='detajet_e_lajmit'),
 ]
