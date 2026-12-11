@@ -5,7 +5,7 @@ AUTOPILOT: lajme automatike nga mediat shqiptare.
   1. lexon RSS-të e mediave,
   2. zgjedh disa lajme të reja (nga burime të ndryshme, pa dublikata),
   3. Gemini e rishkruan çdo lajm me fjalët e veta në shqip,
-  4. publikohet si Artikull me foto, kategori dhe "Burimi: ...".
+  4. publikohet si Artikull me foto dhe kategori (burimi nuk shfaqet në faqe).
 
 Konfigurimi (Render -> Environment):
   GEMINI_API_KEY   çelësi falas nga https://aistudio.google.com/apikey  (i detyrueshëm)
@@ -185,6 +185,31 @@ def _lexo_faqen(url):
 
 FJALE_LOGO = ("logo", "default", "placeholder", "favicon", "no-image", "noimage", "fallback")
 MAX_FOTO = 4
+MIN_GJERESIA = 1000   # slider-i është ~1120px i gjerë: fotot më të vogla duken të turbullta
+
+# Përshkrimi i kategorive për Gemini. Kategoritë e reja që shton në admin
+# përdoren automatikisht (me emrin e tyre si përshkrim).
+PERSHKRIMI_KATEGORIVE = {
+    "Politikë": "politika shqiptare: qeveria, partitë, parlamenti, zgjedhjet, politikanët",
+    "Aktualitet": "lajme të brendshme të Shqipërisë: kronikë, aksidente, krime, drejtësi, ekonomi, shoqëri, arsim, infrastrukturë",
+    "Rajon": "Kosova, Maqedonia e Veriut, Mali i Zi, Serbia dhe Ballkani (përveç sportit dhe showbiz-it)",
+    "Bota": "lajme ndërkombëtare jashtë Ballkanit (përveç sportit dhe showbiz-it)",
+    "Sport": "sporti, futbolli, sportistët",
+    "Lifestyle": (
+        "showbiz, VIP, këngëtarë, aktorë, influencerë, reality show (Big Brother, BBVK), "
+        "marrëdhënie, modë, bukuri, shëndet dhe mirëqenie, ushqim e receta, udhëtime, "
+        "horoskop, kuriozitete"
+    ),
+}
+KATEGORI_TE_NDALUARA = {"Opinion"}  # këto i shkruan vetëm redaksia
+ASNJE = "ASNJË"
+
+
+def _versioni_i_madh(url):
+    """Provon versionin më të madh të fotos (WordPress -300x200, ?width=980)."""
+    i_madh = re.sub(r"-\d{2,4}x\d{2,4}(\.(?:jpe?g|png|webp))", r"\1", url, flags=re.I)
+    i_madh = re.sub(r"([?&](?:width|w)=)\d+", r"\g<1>1600", i_madh)
+    return i_madh
 
 
 def _foto_kandidate(lajm, og_image, te_gjitha):
@@ -214,21 +239,27 @@ def _foto_kandidate(lajm, og_image, te_gjitha):
 
 
 def _shkarko_foto(url):
-    """Shkarkon foton dhe e zvogëlon (për Gemini). Kthen base64 JPEG ose None."""
-    try:
-        resp = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
-        resp.raise_for_status()
-        img = Image.open(io.BytesIO(resp.content))
-        if img.width < 400 or img.height < 220:
-            return None  # shumë e vogël: zakonisht ikonë ose logo
+    """
+    Shkarkon foton (në versionin më të madh) dhe e zvogëlon për Gemini.
+    Kthen (url_perfundimtar, base64 JPEG) ose None nëse foto është e vogël.
+    """
+    for provo in dict.fromkeys([_versioni_i_madh(url), url]):
+        try:
+            resp = requests.get(provo, headers=HEADERS, timeout=TIMEOUT)
+            resp.raise_for_status()
+            img = Image.open(io.BytesIO(resp.content))
+        except Exception as e:
+            logger.info("Foto nuk u shkarkua %s: %s", provo, e)
+            continue
+        # E gjerë mjaftueshëm për slider-in, dhe horizontale (jo portret/katror)
+        if img.width < MIN_GJERESIA or img.width < img.height * 1.3:
+            continue
         img = img.convert("RGB")
         img.thumbnail((640, 640))
         buf = io.BytesIO()
         img.save(buf, "JPEG", quality=80)
-        return base64.b64encode(buf.getvalue()).decode()
-    except Exception as e:
-        logger.info("Foto nuk u shkarkua %s: %s", url, e)
-        return None
+        return provo, base64.b64encode(buf.getvalue()).decode()
+    return None
 
 
 def _foto_nga_wikimedia(kerkimi):
@@ -241,7 +272,7 @@ def _foto_nga_wikimedia(kerkimi):
             params={
                 "action": "query", "format": "json", "generator": "search",
                 "gsrsearch": f"{kerkimi} filetype:bitmap", "gsrnamespace": 6, "gsrlimit": 8,
-                "prop": "imageinfo", "iiprop": "url|mime|size", "iiurlwidth": 1200,
+                "prop": "imageinfo", "iiprop": "url|mime|size|extmetadata", "iiurlwidth": 1600,
             },
             headers={"User-Agent": "KonfidencialeNewsBot/1.0 (https://konfidenciale.onrender.com)"},
             timeout=TIMEOUT,
@@ -250,12 +281,19 @@ def _foto_nga_wikimedia(kerkimi):
         for faqe in faqet:
             info = (faqe.get("imageinfo") or [{}])[0]
             emri = faqe.get("title", "").lower()
-            if (info.get("mime") == "image/jpeg" and info.get("width", 0) >= 600
+            if (info.get("mime") == "image/jpeg"
+                    and info.get("width", 0) >= MIN_GJERESIA
+                    and info.get("width", 0) >= info.get("height", 1) * 1.3
                     and not any(f in emri for f in ("logo", "flag", "map", "coat", "seal"))):
-                return info.get("thumburl") or info.get("url", "")
+                meta = info.get("extmetadata", {})
+                autori = _teksti_pa_html(meta.get("Artist", {}).get("value", ""))[:80]
+                licenca = meta.get("LicenseShortName", {}).get("value", "")
+                # Licencat CC kërkojnë përmendjen e autorit
+                kredit = ", ".join(x for x in (autori, licenca) if x) or "Wikimedia Commons"
+                return info.get("thumburl") or info.get("url", ""), kredit
     except Exception as e:
         logger.info("Wikimedia dështoi për '%s': %s", kerkimi, e)
-    return ""
+    return "", ""
 
 
 # ---------------------------------------------------------------- Gemini
@@ -266,22 +304,36 @@ class GeminiLimit(Exception):
 
 def _shkruaj_me_gemini(lajm, teksti, kategorite, konfig, fotot=()):
     """fotot: lista e fotove (base64) që Gemini i kontrollon për logo."""
+    lista_kategorive = "\n".join(
+        f'- "{k}": {PERSHKRIMI_KATEGORIVE.get(k, k)}' for k in kategorite
+    )
     prompt = f"""Je gazetar i portalit shqiptar "Konfidenciale News".
 Shkruaj një artikull lajmi në gjuhën shqipe bazuar VETËM në faktet e materialit më poshtë.
 
 Rregullat:
-- Shkruaje me fjalët e tua: mos kopjo fjali nga materiali.
+- Rishkruaje me fjalë të tjera: asnjë fjali nuk duhet të jetë e njëjtë me
+  materialin. Ndrysho renditjen e fjalive dhe përdor sinonime, por ruaj
+  saktësisht kuptimin e lajmit.
 - Mos shto asnjë fakt, emër, numër apo citim që nuk është në material.
 - Citimet e drejtpërdrejta të personave mund t'i ruash me thonjëza.
 - Ton neutral dhe profesional, pa opinione.
-- Titull i ri, tërheqës por i saktë (maksimumi 120 shkronja), pa clickbait.
+- Titulli: me fjalë të ndryshme nga titulli origjinal (jo i njëjtë, jo vetëm me
+  një fjalë të ndryshuar), por me të njëjtin kuptim; maksimumi 120 shkronja, pa clickbait.
+- Mos përmend kurrë portalin, televizionin apo mediumin nga ku vjen lajmi
+  (p.sh. mos shkruaj "sipas Telegrafit" apo "raporton BalkanWeb").
 - 4 deri në 6 paragrafë.
-- Zgjidh kategorinë më të përshtatshme nga lista.
+
+KATEGORIA: zgjidh atë që i përshtatet më mirë lajmit:
+{lista_kategorive}
+Showbiz, VIP dhe reality show-t shkojnë GJITHMONË te "Lifestyle", jo te
+"Aktualitet", edhe kur personi është nga Kosova ose nga bota.
+Vendos "{ASNJE}" vetëm për reklama, artikuj të sponsorizuar ose lojëra shpërblyese.
 
 FOTOT: janë bashkëngjitur {len(fotot)} foto, të numëruara 1 deri {len(fotot)} sipas radhës.
 Te "foto" vendos numrin e fotos më të mirë për këtë lajm që NUK ka asnjë logo,
-watermark, emër televizioni/portali, shirit me tekst, titull të shkruar mbi foto
-apo kolazh. Nëse asnjë foto nuk i plotëson këto kushte, vendos 0.
+watermark, emër televizioni/portali, shirit me tekst, titull të shkruar mbi foto,
+kornizë apo shirit të bardhë/ngjyrë në anë, kolazh, screenshot, dhe që është e
+qartë (jo e turbullt). Nëse asnjë foto nuk i plotëson këto kushte, vendos 0.
 Te "foto_kerkim" shkruaj 2-4 fjalë në anglisht për të kërkuar një foto të
 subjektit kryesor (p.sh. emri i personit, ose "Tirana protest").
 
@@ -303,7 +355,7 @@ Materiali:
                 "properties": {
                     "titulli": {"type": "STRING"},
                     "paragrafet": {"type": "ARRAY", "items": {"type": "STRING"}},
-                    "kategoria": {"type": "STRING", "enum": kategorite},
+                    "kategoria": {"type": "STRING", "enum": list(kategorite) + [ASNJE]},
                     "foto": {"type": "INTEGER"},
                     "foto_kerkim": {"type": "STRING"},
                 },
@@ -372,7 +424,7 @@ def _zgjidh_lajmet(lajmet, sa, titujt_e_pare):
             sipas_burimit.setdefault(l["burimi"], []).append(l)
 
     zgjedhur, raundi = [], 0
-    while len(zgjedhur) < sa * 3 and any(len(v) > raundi for v in sipas_burimit.values()):
+    while len(zgjedhur) < sa * 6 and any(len(v) > raundi for v in sipas_burimit.values()):
         for lista in sipas_burimit.values():
             if len(lista) > raundi:
                 l = lista[raundi]
@@ -382,7 +434,7 @@ def _zgjidh_lajmet(lajmet, sa, titujt_e_pare):
     return zgjedhur  # kandidatë (më shumë se `sa`, në rast se disa dështojnë)
 
 
-def _publiko(lajm, konfig, kategorite_db, te_gjitha):
+def _publiko(lajm, konfig, kategorite_db, te_gjitha, thirrjet):
     from .models import Artikull
 
     teksti_faqes, og_image = _lexo_faqen(lajm["linku"])
@@ -391,33 +443,40 @@ def _publiko(lajm, konfig, kategorite_db, te_gjitha):
         logger.info("Autopilot: teksti shumë i shkurtër, kalohet: %s", lajm["linku"])
         return None
 
-    # Fotot kandidate (pa ato me "logo" në emër), të shkarkuara për kontroll nga Gemini
+    # Fotot kandidate (të mëdha, pa logo në emër), të shkarkuara për kontroll nga Gemini
     urls, fotot = [], []
     for url in _foto_kandidate(lajm, og_image, te_gjitha):
-        f = _shkarko_foto(url)
-        if f:
-            urls.append(url)
-            fotot.append(f)
+        rez = _shkarko_foto(url)
+        if rez:
+            urls.append(rez[0])
+            fotot.append(rez[1])
+    if not fotot:
+        # Asnjë foto e madhe: kalohet pa e thirrur Gemini (kursen kuotën falas)
+        logger.info("Autopilot: pa foto të madhe, kalohet: %s", lajm["linku"])
+        return None
 
-    emrat = list(kategorite_db.keys())
+    emrat = [k for k in kategorite_db if k not in KATEGORI_TE_NDALUARA]
+    thirrjet["gemini"] += 1
     r = _shkruaj_me_gemini(lajm, teksti, emrat, konfig, fotot)
+
+    kat = kategorite_db.get(r["kategoria"])
+    if kat is None:
+        # Reklamë / i sponsorizuar: nuk publikohet.
+        logger.info("Autopilot: pa kategori, kalohet: %s", lajm["titulli"])
+        return None
 
     # Foto pa logo: e zgjedhura nga Gemini, përndryshe nga Wikimedia, përndryshe pa foto
     foto, kredit = "", ""
     if 1 <= r["foto"] <= len(urls):
         foto = urls[r["foto"] - 1]
     else:
-        foto = _foto_nga_wikimedia(r["foto_kerkim"])
-        if foto:
-            kredit = " · Foto: Wikimedia Commons"
+        foto, kredit = _foto_nga_wikimedia(r["foto_kerkim"])
 
     permbajtja = "".join(f"<p>{escape(p)}</p>" for p in r["paragrafet"])
-    permbajtja += (
-        f'<p><em>Burimi: <a href="{escape(lajm["linku"])}" target="_blank" '
-        f'rel="noopener nofollow">{escape(lajm["burimi"])}</a>{escape(kredit)}</em></p>'
-    )
+    if foto and kredit:
+        # Vetëm për fotot nga Wikimedia: licenca e kërkon emrin e autorit
+        permbajtja += f"<p><small><em>Foto: {escape(kredit)}</em></small></p>"
 
-    kat = kategorite_db.get(r["kategoria"]) or kategorite_db.get("Aktualitet") or next(iter(kategorite_db.values()))
     return Artikull.objects.create(
         titulli=r["titulli"],
         permbajtja=permbajtja,
@@ -446,11 +505,13 @@ def ekzekuto_autopilotin():
     kandidatet = _zgjidh_lajmet(te_gjitha, konfig["per_here"], titujt_e_pare)
 
     publikuar = 0
+    thirrjet = {"gemini": 0}
+    max_thirrje = konfig["per_here"] + 2  # kufi për kuotën falas të Gemini
     for lajm in kandidatet:
-        if publikuar >= konfig["per_here"]:
+        if publikuar >= konfig["per_here"] or thirrjet["gemini"] >= max_thirrje:
             break
         try:
-            if _publiko(lajm, konfig, kategorite_db, te_gjitha):
+            if _publiko(lajm, konfig, kategorite_db, te_gjitha, thirrjet):
                 publikuar += 1
                 titujt_e_pare.append(list(_fjalet(lajm["titulli"])))
         except GeminiLimit as e:
