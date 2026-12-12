@@ -84,8 +84,9 @@ def rifresko_lajmet_automatike(request):
     (publikon lajme të reja) dhe mban faqen zgjuar në Render.
     Kërkon ?token= që përputhet me SYNC_TOKEN (Render -> Environment).
     """
-    pritet = os.environ.get("SYNC_TOKEN", "")
-    marre = request.GET.get("token", "")
+    # .strip(): Render mund ta ruajë vlerën me një rresht të ri në fund
+    pritet = os.environ.get("SYNC_TOKEN", "").strip()
+    marre = request.GET.get("token", "").strip()
     if not pritet or not hmac.compare_digest(marre.encode(), pritet.encode()):
         return HttpResponse("forbidden", status=403, content_type="text/plain")
     return HttpResponse(nis_autopilotin(), content_type="text/plain")
