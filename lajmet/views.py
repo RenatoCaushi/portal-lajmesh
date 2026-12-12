@@ -1,3 +1,5 @@
+import hmac
+import os
 from datetime import timedelta
 
 from django.shortcuts import render, get_object_or_404, redirect
@@ -80,7 +82,12 @@ def rifresko_lajmet_automatike(request):
     """
     Thirret çdo 10 minuta nga cron-job.org: nis autopilotin në sfond
     (publikon lajme të reja) dhe mban faqen zgjuar në Render.
+    Kërkon ?token= që përputhet me SYNC_TOKEN (Render -> Environment).
     """
+    pritet = os.environ.get("SYNC_TOKEN", "")
+    marre = request.GET.get("token", "")
+    if not pritet or not hmac.compare_digest(marre.encode(), pritet.encode()):
+        return HttpResponse("forbidden", status=403, content_type="text/plain")
     return HttpResponse(nis_autopilotin(), content_type="text/plain")
 
 
