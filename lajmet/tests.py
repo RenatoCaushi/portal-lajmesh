@@ -466,3 +466,60 @@ class AutopilotFotoDhenDublikatatTests(AutopilotTests):
         mbetet, dublikatat = grupet[0]
         self.assertEqual(mbetet.burimi_emri, "Kallxo")  # ka foto
         self.assertEqual([d.burimi_emri for d in dublikatat], ["Koha"])
+
+
+class FaqosjaTests(TestCase):
+    """Faqja kryesore: butoni "Shiko më shumë lajme" dhe lidhjet e shkurtra të faqeve."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.kat = Kategoria.objects.create(emri="Sport")
+        tjeter = Kategoria.objects.create(emri="Bota")
+        # 156 artikuj = 26 faqe me nga 6
+        Artikull.objects.bulk_create([
+            Artikull(titulli=f"Lajmi {i}", slug=f"lajmi-{i}", permbajtja="<p>Tekst.</p>",
+                     kategoria=cls.kat if i % 2 else tjeter,
+                     data_publikimit=MESDITE - timedelta(minutes=i))
+            for i in range(156)
+        ])
+
+    def setUp(self):
+        p = mock.patch("lajmet.views.merr_videot_e_fundit", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_lidhjet_e_faqeve_jane_te_shkurtra(self):
+        html = self.client.get("/?page=6").content.decode()
+        nav = html[html.index('class="faqosja'):]
+        nav = nav[:nav.index("</nav>")]
+        for faqja in (1, 4, 5, 7, 8, 26):
+            self.assertIn(f'href="?page={faqja}"', nav)
+        for faqja in (2, 3, 9, 12, 25):
+            self.assertNotIn(f'href="?page={faqja}"', nav)
+        self.assertIn('<span class="page-link">6</span>', nav)
+        self.assertEqual(nav.count("&hellip;"), 2)
+        self.assertIn("&laquo; Para", nav)
+        self.assertIn("Pas &raquo;", nav)
+
+    def test_butoni_shiko_me_shume(self):
+        html = self.client.get("/").content.decode()
+        self.assertIn("Shiko më shumë lajme", html)
+        self.assertIn('data-url="?page=2&amp;pjese=1"', html)
+        self.assertNotIn("Shiko më shumë lajme</span>", self.client.get("/?page=26").content.decode())
+
+    def test_pjesa_kthen_vetem_kartat(self):
+        r = self.client.get("/?page=2&pjese=1")
+        html = r.content.decode()
+        self.assertEqual(r["X-Faqja-Tjeter"], "3")
+        self.assertEqual(html.count('class="col-md-4 mb-4"'), 6)
+        self.assertIn("Lajmi 6", html)  # faqja 2 nis me artikullin e 7-të
+        self.assertNotIn("<html", html)
+        self.assertNotIn("faqosja", html)
+        self.assertEqual(self.client.get("/?page=26&pjese=1")["X-Faqja-Tjeter"], "")
+
+    def test_kategoria_ruhet_ne_lidhje(self):
+        html = self.client.get(f"/?kategoria={self.kat.id}").content.decode()
+        self.assertIn(f'data-url="?kategoria={self.kat.id}&amp;page=2&amp;pjese=1"', html)
+        self.assertIn(f'href="?kategoria={self.kat.id}&amp;page=13"', html)  # 78 artikuj = 13 faqe
+        pjesa = self.client.get(f"/?kategoria={self.kat.id}&page=2&pjese=1").content.decode()
+        self.assertNotIn(">Bota<", pjesa)

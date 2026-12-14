@@ -129,80 +129,93 @@
         {% endif %}
     </h2>
 
-    <div class="row">
-        {% for artikull in lajmet %}
-            <div class="col-md-4 mb-4">
-                <div class="card h-100 shadow-sm border-0">
-                    <a href="{% url 'detajet_e_lajmit' artikull.slug %}">
-                        {% if artikull.foto_url %}
-                            <img src="{{ artikull.foto_url }}" class="card-img-top" alt="{{ artikull.titulli }}" style="height: 200px; object-fit: cover;">
-                        {% else %}
-                            <div class="bg-secondary text-white d-flex align-items-center justify-content-center" style="height: 200px;">
-                                <span>Pa Imazh</span>
-                            </div>
-                        {% endif %}
-                    </a>
-
-                    <div class="card-body">
-                        {% if artikull.kategoria %}
-                            <a href="{% url 'faqja_kryesore' %}?kategoria={{ artikull.kategoria.id }}" class="text-decoration-none">
-                                <span class="badge bg-primary mb-2">{{ artikull.kategoria.emri }}</span>
-                            </a>
-                        {% endif %}
-
-                        <h5 class="card-title fw-bold">
-                            <a href="{% url 'detajet_e_lajmit' artikull.slug %}" class="text-decoration-none text-dark">
-                                {{ artikull.titulli }}
-                            </a>
-                        </h5>
-
-                        <p class="card-text text-muted">{{ artikull.permbajtja|striptags|truncatewords:20 }}</p>
-                    </div>
-
-                    <div class="card-footer bg-white border-top-0 d-flex justify-content-between align-items-center">
-                        <small class="text-muted"><i class="bi bi-clock me-1"></i>{{ artikull.data_publikimit|date:"d/m/Y H:i" }}</small>
-                        <a href="{% url 'detajet_e_lajmit' artikull.slug %}" class="btn btn-sm btn-outline-primary">Lexo më shumë</a>
-                    </div>
-                </div>
-            </div>
-        {% empty %}
+    <div class="row" id="lista-lajmeve">
+        {% include "lajmet/_kartat.html" %}
+        {% if not lajmet.object_list %}
             <div class="col-12">
                 <div class="alert alert-info">Nuk ka asnjë lajm të publikuar ende.</div>
             </div>
-        {% endfor %}
+        {% endif %}
     </div>
 
-    <!-- NAVIGIMI I FAQEVE (PAGINATION) -->
-    {% if lajmet.has_other_pages %}
-    <nav class="d-flex justify-content-center mt-4">
-        <ul class="pagination">
-            {% if lajmet.has_previous %}
-                <li class="page-item">
-                    <a class="page-link" href="?page={{ lajmet.previous_page_number }}{% if request.GET.kategoria %}&kategoria={{ request.GET.kategoria }}{% endif %}{% if request.GET.kerko %}&kerko={{ request.GET.kerko }}{% endif %}">&laquo; Mbrapa</a>
-                </li>
-            {% else %}
-                <li class="page-item disabled"><span class="page-link">&laquo; Mbrapa</span></li>
-            {% endif %}
+    {% if lajmet.has_next %}
+    <!-- "SHIKO MË SHUMË": ngarkon faqen tjetër poshtë, pa rifreskuar faqen (shfaqet vetëm me JavaScript) -->
+    <div class="text-center mt-2 mb-4 d-none" id="shiko-me-shume-mbajtesi">
+        <button type="button" id="shiko-me-shume" class="btn btn-danger btn-lg rounded-pill px-5 shadow-sm"
+                data-url="?{{ baza_qs }}page={{ lajmet.next_page_number }}&amp;pjese=1">
+            <span class="teksti">Shiko më shumë lajme</span>
+            <span class="spinner-border spinner-border-sm ms-2 d-none" role="status" aria-hidden="true"></span>
+        </button>
+    </div>
+    {% endif %}
 
-            {% for i in lajmet.paginator.page_range %}
-                {% if lajmet.number == i %}
-                    <li class="page-item active"><span class="page-link">{{ i }}</span></li>
+    <!-- NAVIGIMI I FAQEVE: lidhje të thjeshta për Google dhe pa JavaScript -->
+    {% if lajmet.has_other_pages %}
+    <nav class="faqosja mt-3" aria-label="Faqet e lajmeve">
+        <ul class="pagination pagination-sm flex-wrap justify-content-center">
+            {% if lajmet.has_previous %}
+                <li class="page-item"><a class="page-link" rel="prev" href="?{{ baza_qs }}page={{ lajmet.previous_page_number }}">&laquo; Para</a></li>
+            {% endif %}
+            {% for i in faqet %}
+                {% if i == lajmet.paginator.ELLIPSIS %}
+                    <li class="page-item disabled"><span class="page-link">&hellip;</span></li>
+                {% elif i == lajmet.number %}
+                    <li class="page-item active" aria-current="page"><span class="page-link">{{ i }}</span></li>
                 {% else %}
-                    <li class="page-item">
-                        <a class="page-link" href="?page={{ i }}{% if request.GET.kategoria %}&kategoria={{ request.GET.kategoria }}{% endif %}{% if request.GET.kerko %}&kerko={{ request.GET.kerko }}{% endif %}">{{ i }}</a>
-                    </li>
+                    <li class="page-item"><a class="page-link" href="?{{ baza_qs }}page={{ i }}">{{ i }}</a></li>
                 {% endif %}
             {% endfor %}
-
             {% if lajmet.has_next %}
-                <li class="page-item">
-                    <a class="page-link" href="?page={{ lajmet.next_page_number }}{% if request.GET.kategoria %}&kategoria={{ request.GET.kategoria }}{% endif %}{% if request.GET.kerko %}&kerko={{ request.GET.kerko }}{% endif %}">Para &raquo;</a>
-                </li>
-            {% else %}
-                <li class="page-item disabled"><span class="page-link">Para &raquo;</span></li>
+                <li class="page-item"><a class="page-link" rel="next" href="?{{ baza_qs }}page={{ lajmet.next_page_number }}">Pas &raquo;</a></li>
             {% endif %}
         </ul>
     </nav>
     {% endif %}
+
+    <style>
+        .faqosja .page-link { color: #dc3545; border-radius: .375rem; margin: 2px; }
+        .faqosja .page-link:hover { color: #fff; background-color: #dc3545; border-color: #dc3545; }
+        .faqosja .page-item.active .page-link { background-color: #dc3545; border-color: #dc3545; color: #fff; }
+        .faqosja .page-item.disabled .page-link { color: #6c757d; border-color: transparent; background: transparent; }
+    </style>
+
+    <script>
+    (function () {
+        var butoni = document.getElementById('shiko-me-shume');
+        if (!butoni || !window.fetch) return;
+        var mbajtesi = document.getElementById('shiko-me-shume-mbajtesi');
+        var lista = document.getElementById('lista-lajmeve');
+        var teksti = butoni.querySelector('.teksti');
+        var rrotullimi = butoni.querySelector('.spinner-border');
+        mbajtesi.classList.remove('d-none');
+
+        butoni.addEventListener('click', function () {
+            var url = butoni.getAttribute('data-url');
+            butoni.disabled = true;
+            rrotullimi.classList.remove('d-none');
+            teksti.textContent = 'Duke ngarkuar…';
+            fetch(url, { headers: { 'X-Requested-With': 'fetch' } })
+                .then(function (r) {
+                    if (!r.ok) throw new Error(r.status);
+                    var tjetra = r.headers.get('X-Faqja-Tjeter');
+                    return r.text().then(function (html) { return { html: html, tjetra: tjetra }; });
+                })
+                .then(function (p) {
+                    lista.insertAdjacentHTML('beforeend', p.html);
+                    if (p.tjetra) {
+                        butoni.setAttribute('data-url', url.replace(/([?&])page=\d+/, '$1page=' + p.tjetra));
+                        teksti.textContent = 'Shiko më shumë lajme';
+                    } else {
+                        mbajtesi.remove();  // faqja e fundit
+                    }
+                })
+                .catch(function () { teksti.textContent = 'Provo përsëri'; })
+                .then(function () {
+                    butoni.disabled = false;
+                    rrotullimi.classList.add('d-none');
+                });
+        });
+    })();
+    </script>
 
 {% endblock %}
