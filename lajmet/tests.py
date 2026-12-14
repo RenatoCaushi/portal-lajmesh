@@ -323,6 +323,10 @@ class AutopilotFotoDhenDublikatatTests(AutopilotTests):
         for a in Artikull.objects.all():
             self.assertTrue(a.foto_jashtme.startswith("https://"), a.foto_jashtme)
         pjeset = self.post.call_args.kwargs["json"]["contents"][0]["parts"]
+        # Drejtshkrimi kërkohet në të njëjtën thirrje (pa thirrje shtesë)
+        self.assertIn("Drejtshkrimi", pjeset[0]["text"])
+        self.assertIn("ë dhe ç", pjeset[0]["text"])
+        self.assertEqual(self.post.call_count, Artikull.objects.count())
         self.assertEqual(pjeset[1], {"text": "Foto 1:"})
         self.assertIn("inlineData", pjeset[2])
 

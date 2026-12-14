@@ -370,6 +370,10 @@ Rregullat:
 - Mos përmend kurrë portalin, televizionin apo mediumin nga ku vjen lajmi
   (p.sh. mos shkruaj "sipas Telegrafit" apo "raporton BalkanWeb").
 - 4 deri në 6 paragrafë.
+- Drejtshkrimi: korrigjo gabimet e shtypit dhe të drejtshkrimit të materialit
+  (p.sh. "Inverstimi" -> "Investimi") dhe përdor gjithmonë shkronjat ë dhe ç ku
+  duhen (jo "e"/"c" në vend të tyre), si në titull ashtu edhe në tekst. Mos e
+  ndrysho kuptimin, emrat e përveçëm apo numrat, dhe mos e bëj titullin clickbait.
 
 KATEGORIA: zgjidh atë që i përshtatet më mirë lajmit:
 {lista_kategorive}
