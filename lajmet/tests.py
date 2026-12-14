@@ -565,3 +565,45 @@ class FaqosjaEtiketaTests(TestCase):
         self.assertIn("Ndeshja 12", html)
         self.assertNotIn("<html", html)
         self.assertEqual(self.client.get(self.url + "?page=17&pjese=1")["X-Faqja-Tjeter"], "")
+
+
+class KomentetETemplateveTests(TestCase):
+    """Komentet {# #} në Django duhet të jenë në një rresht, përndryshe shfaqen si tekst."""
+
+    def setUp(self):
+        p = mock.patch("lajmet.views.merr_videot_e_fundit", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
+        kat = Kategoria.objects.create(emri="Sport")
+        tag = Tag.objects.create(emri="Futboll")
+        Artikull.objects.bulk_create([
+            Artikull(titulli=f"Lajmi {i}", slug=f"lajmi-{i}", permbajtja="<p>Tekst.</p>",
+                     kategoria=kat, data_publikimit=MESDITE - timedelta(minutes=i))
+            for i in range(30)
+        ])
+        tag.artikuj.set(Artikull.objects.all())
+        self.faqet = [
+            "/", "/?page=2", f"/?kategoria={kat.id}", "/?kerko=Lajmi",
+            "/?page=2&pjese=1", f"/etiketa/{tag.slug}/", f"/etiketa/{tag.slug}/?page=2&pjese=1",
+            Artikull.objects.get(slug="lajmi-1").get_absolute_url(),
+            "/abonohu/", "/regjistrohu/", "/hyr/",
+        ]
+
+    def test_asnje_faqe_nuk_shfaq_komente_te_templateve(self):
+        for url in self.faqet:
+            with self.subTest(url=url):
+                r = self.client.get(url)
+                self.assertEqual(r.status_code, 200)
+                html = r.content.decode()
+                self.assertNotIn("{#", html)
+                self.assertNotIn("#}", html)
+
+    def test_asnje_template_nuk_ka_koment_ne_disa_rreshta(self):
+        import re
+        from pathlib import Path
+        for skedari in Path(__file__).parent.joinpath("templates").rglob("*.html"):
+            teksti = skedari.read_text(encoding="utf-8")
+            for rreshti in teksti.splitlines():
+                if "{#" in rreshti:
+                    with self.subTest(skedari=skedari.name):
+                        self.assertRegex(rreshti, re.compile(r"\{#.*#\}"))

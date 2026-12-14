@@ -1,5 +1,7 @@
-{# Butoni "Shiko më shumë lajme" + lidhjet e shkurtra të faqeve.
-   Kërkon: lajmet (faqja), faqet, baza_qs, dhe kartat brenda #lista-lajmeve. #}
+{% comment %}
+Butoni "Shiko më shumë lajme" + lidhjet e shkurtra të faqeve.
+Kërkon: lajmet (faqja), faqet, baza_qs, dhe kartat brenda #lista-lajmeve.
+{% endcomment %}
 {% if lajmet.has_next %}
 <!-- "SHIKO MË SHUMË": ngarkon faqen tjetër poshtë, pa rifreskuar faqen (shfaqet vetëm me JavaScript) -->
 <div class="text-center mt-2 mb-4 d-none" id="shiko-me-shume-mbajtesi">
