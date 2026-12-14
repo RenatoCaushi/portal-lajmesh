@@ -298,6 +298,30 @@ class PushSubscription(models.Model):
         return f"Abonues #{self.id}"
 
 
+class AutopilotKuota(models.Model):
+    """
+    Sa thirrje Gemini ka bërë autopiloti në një "ditë kuote" (Google e rivendos
+    kuotën falas në mesnatë sipas orës së Paqësorit = 09:00 në Tiranë).
+    Ruhet në databazë që të mos humbasë kur Render rinis serverin.
+    """
+    dita = models.DateField(unique=True, verbose_name="Dita e kuotës (ora e Paqësorit)")
+    thirrje = models.PositiveIntegerField(default=0, verbose_name="Thirrje sot")
+    ora = models.DateTimeField(null=True, blank=True, verbose_name="Ora aktuale")
+    thirrje_ore = models.PositiveIntegerField(default=0, verbose_name="Thirrje këtë orë")
+    bllokuar_deri = models.DateTimeField(null=True, blank=True, verbose_name="Pritet deri")
+    limiti_mesuar = models.PositiveIntegerField(
+        null=True, blank=True, verbose_name="Limiti ditor (nga Google)",
+    )
+
+    class Meta:
+        verbose_name = "Kuota e autopilotit"
+        verbose_name_plural = "Kuota e autopilotit"
+        ordering = ["-dita"]
+
+    def __str__(self):
+        return f"{self.dita}: {self.thirrje} thirrje"
+
+
 class LajmIFundit(models.Model):
     teksti = models.CharField(
         max_length=200,

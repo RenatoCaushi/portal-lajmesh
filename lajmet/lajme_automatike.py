@@ -1,17 +1,19 @@
 """
 AUTOPILOT: lajme automatike nga mediat shqiptare.
 
-Çdo 10 minuta (thirret nga cron-job.org te /lajme-automatike/rifresko/):
+Çdo 15 minuta (thirret nga cron-job.org te /lajme-automatike/rifresko/):
   1. lexon RSS-të e mediave,
-  2. zgjedh disa lajme të reja (nga burime të ndryshme, pa dublikata),
-  3. Gemini e rishkruan çdo lajm me fjalët e veta në shqip,
+  2. rendit lajmet sipas rëndësisë (urgjente / politike / sa media i kanë),
+  3. Gemini e rishkruan çdo lajm me NJË thirrje (titull, tekst, kategori, foto, etiketa),
   4. publikohet si Artikull me foto dhe kategori (burimi nuk shfaqet në faqe).
+Sa lajme publikohen në orë e vendos buxheti ditor i Gemini (shih kuota.py).
 
 Konfigurimi (Render -> Environment):
-  GEMINI_API_KEY   çelësi falas nga https://aistudio.google.com/apikey  (i detyrueshëm)
-  GEMINI_MODEL     modeli (parazgjedhja: gemini-flash-latest)
-  AUTOPILOT_PER_HERE  sa artikuj për çdo ekzekutim (parazgjedhja: 2)
-  AUTOPILOT        vendos "0" për ta ndalur autopilotin
+  GEMINI_API_KEY     çelësi falas nga https://aistudio.google.com/apikey  (i detyrueshëm)
+  GEMINI_MODEL       modeli (parazgjedhja: gemini-flash-lite-latest)
+  GEMINI_RPD         limiti ditor i projektit (opsional, mësohet edhe vetë)
+  AUTOPILOT_MAX_ORE  maksimumi i artikujve në orë (parazgjedhja: 10)
+  AUTOPILOT          vendos "0" për ta ndalur autopilotin
 """
 import base64
 import calendar
@@ -22,6 +24,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone as dt_timezone
 from html import unescape
@@ -33,6 +36,8 @@ from PIL import Image
 from django.core.cache import caches
 from django.db import close_old_connections
 from django.utils.html import escape
+
+from . import kuota
 
 cache = caches["lajme"]  # cache në skedar, e përbashkët për të gjitha proceset
 logger = logging.getLogger(__name__)
@@ -79,8 +84,8 @@ def _konfig():
     return {
         "aktiv": os.environ.get("AUTOPILOT", "1") != "0",
         "api_key": os.environ.get("GEMINI_API_KEY", "").strip(),
-        "model": os.environ.get("GEMINI_MODEL", "gemini-flash-latest").strip(),
-        "per_here": int(os.environ.get("AUTOPILOT_PER_HERE", "2") or 2),
+        # Flash-Lite: limiti falas ditor shumë më i lartë se Flash, mjafton për shqipen
+        "model": os.environ.get("GEMINI_MODEL", "gemini-flash-lite-latest").strip(),
     }
 
 
@@ -110,7 +115,7 @@ def _lexo_burimin(burimi):
         resp.raise_for_status()
         feed = feedparser.parse(resp.content)
     except Exception as e:
-        logger.warning("RSS dështoi për %s: %s", emri, e)
+        logger.debug("RSS dështoi për %s: %s", emri, e)
         return []
 
     lajmet = []
@@ -177,7 +182,7 @@ def _lexo_faqen(url):
         lexuesi.feed(resp.text)
         return " ".join(lexuesi.paragrafet)[:8000], lexuesi.og_image
     except Exception as e:
-        logger.warning("Faqja dështoi %s: %s", url, e)
+        logger.debug("Faqja dështoi %s: %s", url, e)
         return "", ""
 
 
@@ -249,7 +254,7 @@ def _shkarko_foto(url):
             resp.raise_for_status()
             img = Image.open(io.BytesIO(resp.content))
         except Exception as e:
-            logger.info("Foto nuk u shkarkua %s: %s", provo, e)
+            logger.debug("Foto nuk u shkarkua %s: %s", provo, e)
             continue
         # E gjerë mjaftueshëm për slider-in, dhe horizontale (jo portret/katror)
         if img.width < MIN_GJERESIA or img.width < img.height * 1.3:
@@ -292,14 +297,18 @@ def _foto_nga_wikimedia(kerkimi):
                 kredit = ", ".join(x for x in (autori, licenca) if x) or "Wikimedia Commons"
                 return info.get("thumburl") or info.get("url", ""), kredit
     except Exception as e:
-        logger.info("Wikimedia dështoi për '%s': %s", kerkimi, e)
+        logger.debug("Wikimedia dështoi për '%s': %s", kerkimi, e)
     return "", ""
 
 
 # ---------------------------------------------------------------- Gemini
 
 class GeminiLimit(Exception):
-    """Kufiri falas i Gemini u arrit (429): ndalo deri herën tjetër."""
+    """Kufiri falas i Gemini u arrit (429). `teksti` mban gabimin e plotë të Google."""
+
+    def __init__(self, teksti):
+        super().__init__(teksti[:200])
+        self.teksti = teksti
 
 
 def _shkruaj_me_gemini(lajm, teksti, kategorite, konfig, fotot=()):
@@ -337,6 +346,10 @@ qartë (jo e turbullt). Nëse asnjë foto nuk i plotëson këto kushte, vendos 0
 Te "foto_kerkim" shkruaj 2-4 fjalë në anglisht për të kërkuar një foto të
 subjektit kryesor (p.sh. emri i personit, ose "Tirana protest").
 
+ETIKETAT: te "etiketat" vendos 2 deri në 4 etiketa të shkurtra në shqip për
+personat, vendet, institucionet ose temat kryesore (p.sh. "Edi Rama", "SPAK",
+"Tirana", "Futboll"), secila maksimumi 3 fjalë.
+
 Titulli origjinal: {lajm["titulli"]}
 
 Materiali:
@@ -358,8 +371,9 @@ Materiali:
                     "kategoria": {"type": "STRING", "enum": list(kategorite) + [ASNJE]},
                     "foto": {"type": "INTEGER"},
                     "foto_kerkim": {"type": "STRING"},
+                    "etiketat": {"type": "ARRAY", "items": {"type": "STRING"}},
                 },
-                "required": ["titulli", "paragrafet", "kategoria", "foto", "foto_kerkim"],
+                "required": ["titulli", "paragrafet", "kategoria", "foto", "foto_kerkim", "etiketat"],
             },
         },
     }
@@ -370,7 +384,7 @@ Materiali:
         timeout=90,
     )
     if resp.status_code == 429:
-        raise GeminiLimit(resp.text[:200])
+        raise GeminiLimit(resp.text)
     resp.raise_for_status()
     pjeset = resp.json()["candidates"][0]["content"]["parts"]
     rezultati = json.loads("".join(p.get("text", "") for p in pjeset))
@@ -383,6 +397,9 @@ Materiali:
         "kategoria": rezultati.get("kategoria"),
         "foto": int(rezultati.get("foto") or 0),
         "foto_kerkim": (rezultati.get("foto_kerkim") or "").strip(),
+        "etiketat": [
+            e.strip()[:50] for e in rezultati.get("etiketat") or [] if isinstance(e, str) and e.strip()
+        ][:4],
     }
 
 
@@ -405,43 +422,94 @@ def _eshte_dublikate(titulli, titujt_e_pare):
 
 # --------------------------------------------------------------- Autopiloti
 
-def _zgjidh_lajmet(lajmet, sa, titujt_e_pare):
+# Fjalë që e bëjnë një lajm urgjent (pa shkronjat ë/ç, me shkronja të vogla)
+FJALE_URGJENTE = re.compile(
+    r"\b(vras|vritet|vriten|u vra|atentat|shperth|eksploziv|granat|termet|plagos|"
+    r"qellohet|qelloi|te shtena|pengmarr|rrembye|rrembim|zjarr i madh|permbytj|"
+    r"dorehiq|dorehoq|lajm i fundit|urgjent|breaking)"
+)
+# Politikë e madhe: rritet rëndësia, por vetëm kjo nuk e bën urgjent
+FJALE_POLITIKE = re.compile(
+    r"\b(rama|rames|ramen|berish|kryeministr|qeveri|kuvend|parlament|zgjedhj|"
+    r"president|begaj|kurti|spak|opozit|ministr|veliaj|meta)\b"
+)
+MAX_KANDIDATE = 30
+
+
+def _pa_theks(teksti):
+    """'Vrasje në Tiranë, Ramë' -> 'vrasje ne tirane, rame' (për krahasim fjalësh)."""
+    pa = unicodedata.normalize("NFKD", teksti.lower())
+    return "".join(c for c in pa if not unicodedata.combining(c))
+
+
+def _ngjashem(a, b):
+    fa, fb = _fjalet(a), _fjalet(b)
+    return bool(fa and fb) and len(fa & fb) / len(fa | fb) >= 0.3
+
+
+def _rendesia(lajm, te_gjitha, kur):
+    """
+    Pikët e rëndësisë dhe a është urgjent:
+    - sa media të tjera e kanë të njëjtin lajm (lajmet e mëdha i shkruajnë të gjithë),
+    - fjalë urgjente (vrasje, atentat, tërmet...) ose politikë e madhe,
+    - sa i ri është.
+    """
+    burimet = {l["burimi"] for l in te_gjitha if _ngjashem(l["titulli"], lajm["titulli"])}
+    burimet.add(lajm["burimi"])
+    teksti = _pa_theks(lajm["titulli"] + " " + lajm["teksti"][:300])
+    urgjent = bool(FJALE_URGJENTE.search(teksti)) or len(burimet) >= 3
+    politike = bool(FJALE_POLITIKE.search(teksti))
+    ore_vjeter = max(0.0, (kur - lajm["data"]).total_seconds() / 3600)
+    pike = (
+        3 * (len(burimet) - 1)
+        + (6 if urgjent else 0)
+        + (3 if politike else 0)
+        + max(0.0, 2 * (1 - ore_vjeter / MAX_ORE))
+    )
+    return pike, urgjent
+
+
+def _zgjidh_lajmet(lajmet, titujt_e_pare, kur=None):
+    """Kandidatët e rinj, të renditur nga më i rëndësishmi, pa dublikata."""
     from .models import Artikull
 
-    kufiri = datetime.now(dt_timezone.utc) - timedelta(hours=MAX_ORE)
+    kur = kur or datetime.now(dt_timezone.utc)
+    kufiri = kur - timedelta(hours=MAX_ORE)
     te_reja = [l for l in lajmet if l["data"] >= kufiri]
-    te_reja.sort(key=lambda l: l["data"], reverse=True)
 
     ekzistojne = set(
         Artikull.objects.filter(burimi_url__in=[l["linku"] for l in te_reja])
         .values_list("burimi_url", flat=True)
     )
+    te_reja = [l for l in te_reja if l["linku"] not in ekzistojne]
 
-    # Një për burim në çdo raund, që të ketë larmi burimesh
-    sipas_burimit = {}
     for l in te_reja:
-        if l["linku"] not in ekzistojne:
-            sipas_burimit.setdefault(l["burimi"], []).append(l)
+        l["pike"], l["urgjent"] = _rendesia(l, lajmet, kur)
+    te_reja.sort(key=lambda l: (l["pike"], l["data"]), reverse=True)
 
-    zgjedhur, raundi = [], 0
-    while len(zgjedhur) < sa * 6 and any(len(v) > raundi for v in sipas_burimit.values()):
-        for lista in sipas_burimit.values():
-            if len(lista) > raundi:
-                l = lista[raundi]
-                if not _eshte_dublikate(l["titulli"], titujt_e_pare + [list(_fjalet(z["titulli"])) for z in zgjedhur]):
-                    zgjedhur.append(l)
-        raundi += 1
-    return zgjedhur  # kandidatë (më shumë se `sa`, në rast se disa dështojnë)
+    zgjedhur, nga_burimi = [], {}
+    for l in te_reja:
+        if nga_burimi.get(l["burimi"], 0) >= 2:
+            continue  # larmi burimesh
+        te_pare = titujt_e_pare + [list(_fjalet(z["titulli"])) for z in zgjedhur]
+        if _eshte_dublikate(l["titulli"], te_pare):
+            continue
+        zgjedhur.append(l)
+        nga_burimi[l["burimi"]] = nga_burimi.get(l["burimi"], 0) + 1
+        if len(zgjedhur) >= MAX_KANDIDATE:
+            break
+    return zgjedhur
 
 
-def _publiko(lajm, konfig, kategorite_db, te_gjitha, thirrjet):
-    from .models import Artikull
-
+def _pergatit(lajm, te_gjitha):
+    """
+    Gjithçka që NUK kërkon Gemini: teksti i plotë dhe fotot e mëdha.
+    Kthen (teksti, urls, fotot) ose arsyen pse kalohet ("shkurter" / "pa_foto").
+    """
     teksti_faqes, og_image = _lexo_faqen(lajm["linku"])
     teksti = teksti_faqes if len(teksti_faqes) > len(lajm["teksti"]) else lajm["teksti"]
     if len(teksti) < 200:
-        logger.info("Autopilot: teksti shumë i shkurtër, kalohet: %s", lajm["linku"])
-        return None
+        return "shkurter"
 
     # Fotot kandidate (të mëdha, pa logo në emër), të shkarkuara për kontroll nga Gemini
     urls, fotot = [], []
@@ -451,19 +519,28 @@ def _publiko(lajm, konfig, kategorite_db, te_gjitha, thirrjet):
             urls.append(rez[0])
             fotot.append(rez[1])
     if not fotot:
-        # Asnjë foto e madhe: kalohet pa e thirrur Gemini (kursen kuotën falas)
-        logger.info("Autopilot: pa foto të madhe, kalohet: %s", lajm["linku"])
-        return None
+        return "pa_foto"  # kalohet pa e thirrur Gemini (kursen kuotën)
+    return teksti, urls, fotot
+
+
+def _ruaj_etiketat(artikulli, emrat):
+    from .models import Tag
+
+    for emri in emrat:
+        tag = Tag.objects.filter(emri__iexact=emri).first() or Tag.objects.create(emri=emri)
+        artikulli.tagjet.add(tag)
+
+
+def _publiko(lajm, konfig, kategorite_db, teksti, urls, fotot):
+    """NJË thirrje Gemini (titull + tekst + kategori + foto + etiketa), pastaj ruajtja."""
+    from .models import Artikull
 
     emrat = [k for k in kategorite_db if k not in KATEGORI_TE_NDALUARA]
-    thirrjet["gemini"] += 1
     r = _shkruaj_me_gemini(lajm, teksti, emrat, konfig, fotot)
 
     kat = kategorite_db.get(r["kategoria"])
     if kat is None:
-        # Reklamë / i sponsorizuar: nuk publikohet.
-        logger.info("Autopilot: pa kategori, kalohet: %s", lajm["titulli"])
-        return None
+        return None  # reklamë / i sponsorizuar: nuk publikohet
 
     # Foto pa logo: e zgjedhura nga Gemini, përndryshe nga Wikimedia, përndryshe pa foto
     foto, kredit = "", ""
@@ -477,7 +554,7 @@ def _publiko(lajm, konfig, kategorite_db, te_gjitha, thirrjet):
         # Vetëm për fotot nga Wikimedia: licenca e kërkon emrin e autorit
         permbajtja += f"<p><small><em>Foto: {escape(kredit)}</em></small></p>"
 
-    return Artikull.objects.create(
+    artikulli = Artikull.objects.create(
         titulli=r["titulli"],
         permbajtja=permbajtja,
         kategoria=kat,
@@ -485,9 +562,36 @@ def _publiko(lajm, konfig, kategorite_db, te_gjitha, thirrjet):
         burimi_url=lajm["linku"],
         foto_jashtme=foto if len(foto) <= 500 else "",
     )
+    _ruaj_etiketat(artikulli, r["etiketat"])
+    return artikulli
 
 
-def ekzekuto_autopilotin():
+def _ora(dt):
+    return dt.astimezone(kuota.TIRANE).strftime("%H:%M") if dt else "-"
+
+
+def _stat_bosh():
+    return dict(publikuar=0, pa_foto=0, shkurter=0, refuzuar=0, gabim=0, pa_buxhet=0)
+
+
+def _rreshti_i_logut(stat, plan, model):
+    """Një rresht i qartë për çdo ekzekutim (Render -> Logs, kërko 'Autopilot')."""
+    kaluar = stat["pa_foto"] + stat["shkurter"] + stat["refuzuar"] + stat["gabim"] + stat["pa_buxhet"]
+    rreshti = (
+        f"Autopilot: publikuar={stat['publikuar']} kaluar={kaluar} "
+        f"(pa_foto={stat['pa_foto']} shkurter={stat['shkurter']} refuzuar={stat['refuzuar']} "
+        f"gabim={stat['gabim']} pa_buxhet={stat['pa_buxhet']}) "
+        f"gemini_sot={plan.thirrje_sot}/{plan.limiti} kuota_mbetur={plan.mbetur} "
+        f"kete_ore={plan.thirrje_ore}/{plan.kufiri_ores} model={model}"
+    )
+    if plan.bllokuar_deri:
+        rreshti += f" | kuota e mbaruar, pritet deri {_ora(plan.bllokuar_deri)}"
+    elif not plan.ne_dritare:
+        rreshti += " | jashtë orarit 07-23 (vetëm lajme urgjente)"
+    return rreshti
+
+
+def ekzekuto_autopilotin(kur=None):
     """Një ekzekutim i plotë. Kthen numrin e artikujve të publikuar."""
     from .models import Kategoria
 
@@ -500,29 +604,58 @@ def ekzekuto_autopilotin():
     if not kategorite_db:
         return 0
 
+    stat = _stat_bosh()
+    plan = kuota.plani(kur)
+    if plan.bllokuar_deri or (plan.normale == 0 and plan.urgjente == 0):
+        # Nuk ka buxhet: as RSS nuk lexohet, as Gemini nuk thirret
+        logger.info(_rreshti_i_logut(stat, plan, konfig["model"]))
+        return 0
+
     titujt_e_pare = cache.get(TITUJT_KEY) or []
     te_gjitha = _merr_nga_rss()
-    kandidatet = _zgjidh_lajmet(te_gjitha, konfig["per_here"], titujt_e_pare)
+    kandidatet = _zgjidh_lajmet(te_gjitha, titujt_e_pare, kur)
 
-    publikuar = 0
-    thirrjet = {"gemini": 0}
-    max_thirrje = konfig["per_here"] + 2  # kufi për kuotën falas të Gemini
+    normale = kuota.per_kete_ekzekutim(plan)  # lajme sipas kufirit të orës
+    # Lajmet urgjente mund të marrin edhe pak nga rezerva (edhe jashtë orarit)
+    shtese = min(kuota.URGJENTE_PER_EKZEKUTIM, max(0, plan.urgjente - normale))
     for lajm in kandidatet:
-        if publikuar >= konfig["per_here"] or thirrjet["gemini"] >= max_thirrje:
+        if normale <= 0 and shtese <= 0:
             break
+        if normale <= 0 and not lajm["urgjent"]:
+            stat["pa_buxhet"] += 1
+            continue
+
+        gati = _pergatit(lajm, te_gjitha)
+        if isinstance(gati, str):
+            stat[gati] += 1
+            continue
+
+        kuota.regjistro_thirrje(kur)  # Google e numëron edhe nëse dështon
+        if normale > 0:
+            normale -= 1
+        else:
+            shtese -= 1
         try:
-            if _publiko(lajm, konfig, kategorite_db, te_gjitha, thirrjet):
-                publikuar += 1
+            if _publiko(lajm, konfig, kategorite_db, *gati):
+                stat["publikuar"] += 1
                 titujt_e_pare.append(list(_fjalet(lajm["titulli"])))
+            else:
+                stat["refuzuar"] += 1
         except GeminiLimit as e:
-            logger.warning("Autopilot: kufiri i Gemini u arrit: %s", e)
+            deri, limit_ditor, lloji = kuota.analizo_429(e.teksti, kur)
+            kuota.blloko(deri, limit_ditor, kur)
+            logger.warning(
+                "Autopilot: kuota %s e Gemini u arrit%s, pritet deri %s",
+                lloji, f" (limiti ditor {limit_ditor})" if limit_ditor else "", _ora(deri),
+            )
             break
         except Exception as e:
+            stat["gabim"] += 1
             logger.warning("Autopilot dështoi për %s: %s", lajm["linku"], e)
 
     cache.set(TITUJT_KEY, titujt_e_pare[-300:], 24 * 60 * 60)
-    logger.info("Autopilot: u publikuan %s artikuj", publikuar)
-    return publikuar
+    logger.info(_rreshti_i_logut(stat, kuota.plani(kur), konfig["model"]))
+    return stat["publikuar"]
 
 
 def _ne_sfond():
@@ -545,6 +678,11 @@ def nis_autopilotin():
         return "autopilot joaktiv (AUTOPILOT=0)"
     if not konfig["api_key"]:
         return "mungon GEMINI_API_KEY"
+    plan = kuota.plani()
+    if plan.bllokuar_deri:
+        # Kuota e mbaruar: Gemini nuk thirret deri në rivendosje (09:00 Tiranë)
+        logger.info(_rreshti_i_logut(_stat_bosh(), plan, konfig["model"]))
+        return f"ok (kuota e mbaruar, pritet deri {_ora(plan.bllokuar_deri)})"
     koha_fundit = cache.get(KOHA_KEY)
     if koha_fundit and time.time() - koha_fundit < MIN_SEKONDA:
         return "ok (u ekzekutua së fundmi)"

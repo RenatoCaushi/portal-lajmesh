@@ -2,7 +2,7 @@ from django import forms
 from django.contrib import admin
 from django.utils.html import format_html
 
-from .models import Kategoria, Tag, Artikull, Koment, Video, Reklama, Media, LajmIFundit
+from .models import Kategoria, Tag, Artikull, Koment, Video, Reklama, Media, LajmIFundit, AutopilotKuota
 from .widgets import MediaPickerWidget
 
 
@@ -88,3 +88,9 @@ class LajmIFunditAdmin(admin.ModelAdmin):
     list_filter = ('eshte_aktiv', 'data_krijimit')
     search_fields = ('teksti',)
     list_editable = ('eshte_aktiv',)
+
+@admin.register(AutopilotKuota)
+class AutopilotKuotaAdmin(admin.ModelAdmin):
+    """Sa thirrje Gemini janë bërë çdo ditë (vetëm për lexim)."""
+    list_display = ("dita", "thirrje", "thirrje_ore", "limiti_mesuar", "bllokuar_deri")
+    readonly_fields = ("dita", "thirrje", "ora", "thirrje_ore", "limiti_mesuar", "bllokuar_deri")

@@ -79,8 +79,9 @@ Settings are read from environment variables: on Render under **Environment**, l
 | `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` | Photo storage |
 | `GEMINI_API_KEY` | Google Gemini key for the autopilot (free at aistudio.google.com) |
 | `SYNC_TOKEN` | Secret token required by the autopilot trigger URL |
-| `GEMINI_MODEL` | *Optional.* Gemini model, default `gemini-flash-latest` |
-| `AUTOPILOT_PER_HERE` | *Optional.* Articles per run, default `2` |
+| `GEMINI_MODEL` | *Optional.* Gemini model, default `gemini-flash-lite-latest` |
+| `GEMINI_RPD` | *Optional.* Daily Gemini request limit. If not set, the autopilot learns it from Google's quota error (starts at `500`). |
+| `AUTOPILOT_MAX_ORE` | *Optional.* Maximum articles per hour, default `10` |
 | `AUTOPILOT` | *Optional.* Set to `0` to turn the autopilot off |
 
 To schedule the autopilot, have a scheduler such as cron-job.org call this URL every 10–15 minutes:

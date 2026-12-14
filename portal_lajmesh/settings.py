@@ -256,6 +256,12 @@ LOGGING = {
             'level': 'ERROR',
             'propagate': False,
         },
+        # Autopiloti: një rresht për çdo ekzekutim (publikuar / kaluar / kuota)
+        'lajmet': {
+            'handlers': ['console'],
+            'level': 'INFO',
+            'propagate': False,
+        },
     },
 }
 # Cache: "default" në memorie; "lajme" në skedar, që lajmet automatike
