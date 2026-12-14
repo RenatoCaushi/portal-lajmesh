@@ -58,7 +58,17 @@ class Media(models.Model):
         return self.titulli or self.skedari.name.split("/")[-1]
 
 
+class ArtikujPublikuar(models.Manager):
+    """Vetëm artikujt aktivë ("Publikuar" i zgjedhur në admin)."""
+
+    def get_queryset(self):
+        return super().get_queryset().filter(eshte_publikuar=True)
+
+
 class Artikull(models.Model):
+    objects = models.Manager()        # të gjithë (admini)
+    publikuar = ArtikujPublikuar()    # vetëm të publikuarit (faqja)
+
     titulli = models.CharField(max_length=200)
     slug = models.SlugField(max_length=255, unique=True, blank=True, null=True)
 

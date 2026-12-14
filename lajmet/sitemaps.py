@@ -6,7 +6,7 @@ class ArtikullSitemap(Sitemap):
     priority = 0.9
 
     def items(self):
-        return Artikull.objects.all().order_by('-data_publikimit')
+        return Artikull.publikuar.all().order_by('-data_publikimit')
 
     def lastmod(self, obj):
         return obj.data_publikimit

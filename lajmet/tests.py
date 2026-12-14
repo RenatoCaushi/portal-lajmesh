@@ -270,3 +270,195 @@ class AutopilotTests(TestCase):
             self.assertEqual(auto.ekzekuto_autopilotin(MESDITE), 0)
         self.post.assert_not_called()
         self.assertIn("pa_foto=5", log.output[-1])
+
+
+def _me_te_dhena(lajmet, kur):
+    return lambda: [dict(l, data=kur - timedelta(minutes=20)) for l in lajmet]
+
+
+KAPTEC = [
+    dict(_lajm(11, "Kurti viziton fabrikën “KAPtec” në Gjilan: Do të nisë prodhimin e municioneve vitin e ardhshëm", "Kallxo"),
+         teksti="Kryeministri i Kosovës, Albin Kurti, ka vizituar fabrikën KAPtec në Gjilan."),
+    dict(_lajm(12, "Fabrika e parë e municionit në Kosovë, Kurti: Prodhimi me makineri amerikane", "Telegrafi"),
+         teksti="Kryeministri i Kosovës, Albin Kurti, tha se fabrika KAPtec në Gjilan pritet të nisë prodhimin e municioneve."),
+    dict(_lajm(13, "Albin Kurti inspekton fabrikën e municioneve KAPtec në Gjilan", "Koha"),
+         teksti="Albin Kurti ka inspektuar sot fabrikën KAPtec në Gjilan ku do të prodhohen municione."),
+]
+
+
+@mock.patch.dict("os.environ", {
+    "GEMINI_API_KEY": "test", "GEMINI_RPD": "", "AUTOPILOT_MAX_ORE": "", "AUTOPILOT": "1",
+})
+class AutopilotFotoDhenDublikatatTests(AutopilotTests):
+    """Fotot e detyrueshme, një lajm vetëm një herë, kategoritë e përziera, riparimi."""
+
+    test_nje_thirrje_per_artikull_dhe_kufiri_i_ekzekutimit = None
+    test_etiketat_ruhen = None
+    test_lajmi_urgjent_del_i_pari = None
+    test_jashte_orarit_publikohet_vetem_lajmi_urgjent = None
+    test_429_ditore_ndalon_thirrjet_deri_ne_rivendosje = None
+    test_nis_autopilotin_nuk_nis_kur_kuota_ka_mbaruar = None
+    test_lajm_pa_foto_nuk_e_thirr_gemini = None
+
+    def _gemini(self, foto=1, kategoria="Aktualitet"):
+        def pergjigje(*a, **k):
+            r = _pergjigje_gemini(f"Titull {self.post.call_count}", kategoria)
+            teksti = json.loads(r.json.return_value["candidates"][0]["content"]["parts"][0]["text"])
+            teksti["foto"] = foto
+            r.json.return_value["candidates"][0]["content"]["parts"][0]["text"] = json.dumps(teksti)
+            return r
+        self.post.side_effect = pergjigje
+
+    def test_artikull_pa_foto_nuk_publikohet_kurre(self):
+        self._gemini(foto=0)  # Gemini: asnjë foto pa logo; Wikimedia: asgjë
+        with self.assertLogs("lajmet.lajme_automatike", "INFO") as log:
+            self.assertEqual(auto.ekzekuto_autopilotin(MESDITE), 0)
+        self.assertFalse(Artikull.objects.exists())
+        self.assertIn("foto_refuzuar=3", log.output[-1])
+
+    def test_foto_ruhet_dhe_fotot_numerohen_per_gemini(self):
+        self._gemini(foto=1)
+        auto.ekzekuto_autopilotin(MESDITE)
+        self.assertTrue(Artikull.objects.exists())
+        for a in Artikull.objects.all():
+            self.assertTrue(a.foto_jashtme.startswith("https://"), a.foto_jashtme)
+        pjeset = self.post.call_args.kwargs["json"]["contents"][0]["parts"]
+        self.assertEqual(pjeset[1], {"text": "Foto 1:"})
+        self.assertIn("inlineData", pjeset[2])
+
+    def test_foto_nga_wikimedia_kur_gemini_refuzon_fotot(self):
+        self._gemini(foto=0)
+        auto._foto_nga_wikimedia.return_value = ("https://upload.wikimedia.org/a.jpg", "Autori, CC BY-SA 4.0")
+        auto.ekzekuto_autopilotin(MESDITE)
+        a = Artikull.objects.first()
+        self.assertEqual(a.foto_jashtme, "https://upload.wikimedia.org/a.jpg")
+        self.assertIn("CC BY-SA 4.0", a.permbajtja)
+
+    def test_i_njejti_lajm_nga_tre_media_publikohet_nje_here(self):
+        auto._merr_nga_rss.side_effect = _me_te_dhena(KAPTEC, MESDITE)
+        auto.ekzekuto_autopilotin(MESDITE)
+        self.assertEqual(Artikull.objects.count(), 1)
+        self.assertEqual(self.post.call_count, 1)
+        # Ekzekutimi tjetër (edhe pas një deploy që fshin cache-n): lajmi është i mbuluar
+        caches["default"].clear()
+        auto.ekzekuto_autopilotin(MESDITE + timedelta(minutes=15))
+        self.assertEqual(Artikull.objects.count(), 1)
+        self.assertEqual(self.post.call_count, 1)
+
+    def test_lajmi_i_mbuluar_edhe_kur_versioni_i_publikuar_ka_dale_nga_rss(self):
+        auto._merr_nga_rss.side_effect = _me_te_dhena(KAPTEC[:1], MESDITE)
+        auto.ekzekuto_autopilotin(MESDITE)
+        self.assertEqual(Artikull.objects.count(), 1)
+        Artikull.objects.update(
+            titulli="Kurti viziton fabrikën KAPtec në Gjilan, municionet nga viti i ardhshëm",
+            permbajtja="<p>Albin Kurti vizitoi fabrikën KAPtec në Gjilan për municione.</p>",
+        )
+        # Tani në RSS është vetëm versioni i Koha-s
+        auto._merr_nga_rss.side_effect = _me_te_dhena(KAPTEC[2:], MESDITE)
+        auto.ekzekuto_autopilotin(MESDITE + timedelta(minutes=15))
+        self.assertEqual(Artikull.objects.count(), 1)
+
+    def test_lajmi_i_shumte_eshte_urgjent(self):
+        auto._merr_nga_rss.side_effect = _me_te_dhena(KAPTEC + LAJMET[:2], MESDITE)
+        kandidatet = auto._zgjidh_lajmet(auto._merr_nga_rss(), MESDITE)
+        self.assertTrue(kandidatet[0]["urgjent"])
+        self.assertEqual(len(kandidatet[0]["anetaret"]), 3)
+        self.assertEqual(len(kandidatet), 3)
+
+    def test_kategorite_perzihen(self):
+        rajon = [
+            _lajm(21, "Kurti takon ambasadorin amerikan në Prishtinë", "Koha"),
+            _lajm(22, "Osmani: Kosova do të anëtarësohet në NATO", "Telegrafi"),
+            _lajm(23, "Serbia mbyll pikën kufitare me Kosovën në Jarinje", "Kallxo"),
+            _lajm(24, "Mitrovicë: Hapet ura mbi lumin Ibër për këmbësorët", "Insajderi"),
+        ]
+        te_tjera = [
+            _lajm(25, "Superliga: Tirana fiton ndeshjen me golin e minutës së fundit", "Panorama"),
+            _lajm(26, "Trump takon Putin në samitin e G20 në Florida", "ATA"),
+        ]
+        for l in rajon:
+            l["teksti"] = "Kosova dhe Serbia, Kurti dhe Vucic, deklaratë e qeverisë në Prishtinë."
+        auto._merr_nga_rss.side_effect = _me_te_dhena(rajon + te_tjera, MESDITE)
+        kandidatet = auto._zgjidh_lajmet(auto._merr_nga_rss(), MESDITE)
+        tre_te_paret = [g["kategoria_e_pritur"] for g in kandidatet[:3]]
+        self.assertEqual(sorted(tre_te_paret), ["Bota", "Rajon", "Sport"])
+
+    def test_kategoria_e_pritur(self):
+        def kat(titulli, burimi="Panorama"):
+            return auto._kategoria_e_pritur({"titulli": titulli, "teksti": "", "burimi": burimi})
+        self.assertEqual(kat("Ndeshja e Kombëtares përfundon me barazim"), "Sport")
+        self.assertEqual(kat("Këngëtarja feston ditëlindjen me një koncert"), "Lifestyle")
+        self.assertEqual(kat("Kurti viziton Gjilanin"), "Rajon")
+        self.assertEqual(kat("Putin flet për Ukrainën"), "Bota")
+        self.assertEqual(kat("Rama: Qeveria miraton buxhetin"), "Politikë")
+        self.assertEqual(kat("Aksident në autostradën Tiranë-Durrës"), "Aktualitet")
+        self.assertEqual(kat("Aksident në Ferizaj", "Koha"), "Rajon")
+
+    def _artikull_pa_foto(self, nr):
+        return Artikull.objects.create(
+            titulli=f"Artikull pa foto {nr}", permbajtja="<p>Tekst.</p>",
+            kategoria=Kategoria.objects.get(emri="Aktualitet"),
+            burimi_emri="Koha", burimi_url=f"https://koha.net/pa-foto-{nr}",
+            data_publikimit=MESDITE - timedelta(hours=2),
+        )
+
+    def test_riparimi_shton_foton_ose_e_heq_artikullin(self):
+        me_foto = self._artikull_pa_foto(1)
+        pa_og = self._artikull_pa_foto(2)
+        me_logo = self._artikull_pa_foto(3)
+        og = {
+            me_foto.burimi_url: "https://koha.net/foto-e-mire.jpg",
+            pa_og.burimi_url: "",
+            me_logo.burimi_url: "https://koha.net/foto-me-logo.jpg",
+        }
+        auto._lexo_faqen.side_effect = lambda url: ("Tekst i gjatë i lajmit. " * 20, og.get(url, ""))
+
+        def pergjigje(*a, **k):
+            pjeset = k["json"]["contents"][0]["parts"]
+            if "e_pershtatshme" in json.dumps(k["json"]["generationConfig"]):
+                e_mire = pjeset[1]["inlineData"]["data"] == "b64-mire"
+                r = mock.Mock(status_code=200)
+                r.json.return_value = {"candidates": [{"content": {"parts": [
+                    {"text": json.dumps({"e_pershtatshme": e_mire})}]}}]}
+                return r
+            return _pergjigje_gemini(f"Titull {self.post.call_count}")
+        self.post.side_effect = pergjigje
+        auto._shkarko_foto.side_effect = lambda url: (url, "b64-mire" if "e-mire" in url else "b64")
+
+        with self.assertLogs("lajmet.lajme_automatike", "INFO") as log:
+            auto.ekzekuto_autopilotin(MESDITE)
+        for a in (me_foto, pa_og, me_logo):
+            a.refresh_from_db()
+        self.assertEqual(me_foto.foto_jashtme, "https://koha.net/foto-e-mire.jpg")
+        self.assertTrue(me_foto.eshte_publikuar)
+        self.assertFalse(pa_og.eshte_publikuar)
+        self.assertFalse(me_logo.eshte_publikuar)
+        self.assertIn("foto e shtuar=1 hequr pa foto=2", log.output[-1])
+
+        # Faqja kryesore nuk i shfaq artikujt e hequr
+        faqja = Client().get("/").content.decode()
+        self.assertIn("Artikull pa foto 1", faqja)
+        self.assertNotIn("Artikull pa foto 2", faqja)
+        self.assertEqual(Client().get(pa_og.get_absolute_url()).status_code, 404)
+
+    def test_gjej_dublikatat(self):
+        kat = Kategoria.objects.get(emri="Aktualitet")
+        artikujt = [
+            Artikull.objects.create(
+                titulli=t, permbajtja=f"<p>{p}</p>", kategoria=kat, burimi_emri=b,
+                burimi_url=f"https://{b.lower()}.net/{i}", foto_jashtme=f, shikime=s,
+            )
+            for i, (t, p, b, f, s) in enumerate([
+                ("Albin Kurti inspekton fabrikën e municioneve KAPtec në Gjilan",
+                 "Kurti vizitoi fabrikën KAPtec në Gjilan.", "Koha", "", 50),
+                ("Gjilan: Fabrika KAPtec pritet të nisë prodhimin e municioneve",
+                 "Fabrika KAPtec në Gjilan do prodhojë municione.", "Kallxo", "https://x.al/f.jpg", 3),
+                ("Aksident në autostradën Tiranë-Durrës, dy të plagosur",
+                 "Dy persona u plagosën në autostradë.", "ATA", "https://x.al/a.jpg", 1),
+            ])
+        ]
+        grupet = auto.gjej_dublikatat(artikujt)
+        self.assertEqual(len(grupet), 1)
+        mbetet, dublikatat = grupet[0]
+        self.assertEqual(mbetet.burimi_emri, "Kallxo")  # ka foto
+        self.assertEqual([d.burimi_emri for d in dublikatat], ["Koha"])

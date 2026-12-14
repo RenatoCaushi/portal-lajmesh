@@ -24,7 +24,7 @@ def faqja_kryesore(request):
     except Exception:
         pass
 
-    lajmet_list = Artikull.objects.all().order_by('-data_publikimit')
+    lajmet_list = Artikull.publikuar.all().order_by('-data_publikimit')
 
     kerko = request.GET.get('kerko')
     if kerko:
@@ -51,14 +51,14 @@ def faqja_kryesore(request):
     if not kerko and not kategoria_id:
         para_7_ditesh = timezone.now() - timedelta(days=7)
         me_te_lexuarat = list(
-            Artikull.objects.filter(
+            Artikull.publikuar.filter(
                 data_publikimit__gte=para_7_ditesh,
                 shikime__gt=0,
             ).order_by('-shikime', '-data_publikimit')[:5]
         )
         if not me_te_lexuarat:
             me_te_lexuarat = list(
-                Artikull.objects.filter(shikime__gt=0)
+                Artikull.publikuar.filter(shikime__gt=0)
                 .order_by('-shikime', '-data_publikimit')[:5]
             )
 
@@ -93,7 +93,9 @@ def rifresko_lajmet_automatike(request):
 
 
 def detajet_e_lajmit(request, slug):
-    artikull = get_object_or_404(Artikull, slug=slug)
+    # Artikujt e hequr nga publikimi i sheh vetëm stafi
+    burimi = Artikull.objects if request.user.is_staff else Artikull.publikuar
+    artikull = get_object_or_404(burimi, slug=slug)
 
     # Trajtimi i dërgimit të formularit të komenteve
     if request.method == 'POST':
@@ -139,7 +141,7 @@ def detajet_e_lajmit(request, slug):
 def lajmet_sipas_etiketes(request, slug):
     tag = get_object_or_404(Tag, slug=slug)
     lajmet_list = (
-        Artikull.objects.filter(tagjet=tag)
+        Artikull.publikuar.filter(tagjet=tag)
         .select_related('foto_media', 'kategoria')
         .order_by('-data_publikimit')
     )
@@ -238,7 +240,7 @@ def sitemap_xml(request):
 
     # 3. Artikujt duke përdorur slug-un ekzistues
     try:
-        artikujt = Artikull.objects.all().order_by('-data_publikimit')[:200]
+        artikujt = Artikull.publikuar.all().order_by('-data_publikimit')[:200]
         for art in artikujt:
             if art.slug:
                 url = request.build_absolute_uri(reverse('detajet_e_lajmit', kwargs={'slug': art.slug}))
