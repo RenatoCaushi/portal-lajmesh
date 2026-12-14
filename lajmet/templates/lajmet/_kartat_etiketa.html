@@ -1,0 +1,18 @@
+{# Kartat e faqes së etiketës: përdoren edhe nga "Shiko më shumë lajme" (?pjese=1) #}
+{% for artikull in lajmet %}
+    <div class="col-md-6 col-lg-4">
+        <div class="card h-100 shadow-sm">
+            {% if artikull.foto_url %}
+                <a href="{{ artikull.get_absolute_url }}">
+                    <img src="{{ artikull.foto_url }}" class="card-img-top" style="height: 200px; object-fit: cover;" alt="{{ artikull.titulli }}">
+                </a>
+            {% endif %}
+            <div class="card-body">
+                <small class="text-muted">{{ artikull.kategoria.emri }} · {{ artikull.data_publikimit|date:"d/m/Y H:i" }}</small>
+                <h5 class="card-title fw-bold mt-1">
+                    <a href="{{ artikull.get_absolute_url }}" class="text-dark text-decoration-none">{{ artikull.titulli }}</a>
+                </h5>
+            </div>
+        </div>
+    </div>
+{% endfor %}

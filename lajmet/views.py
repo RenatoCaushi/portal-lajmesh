@@ -19,6 +19,33 @@ from .lajme_automatike import nis_autopilotin
 LAJME_PER_FAQE = 6
 
 
+def _faqosja(request, lajmet_list, per_faqe, kartat):
+    """
+    Faqja e kërkuar e lajmeve. Për "Shiko më shumë lajme" (?pjese=1) kthen direkt
+    vetëm kartat (HttpResponse); përndryshe një dict për kontekstin e faqes.
+    """
+    paginator = Paginator(lajmet_list, per_faqe)
+    lajmet = paginator.get_page(request.GET.get('page'))
+
+    if request.GET.get('pjese'):
+        pergjigja = render(request, kartat, {'lajmet': lajmet})
+        pergjigja['X-Faqja-Tjeter'] = lajmet.next_page_number() if lajmet.has_next() else ''
+        pergjigja['X-Robots-Tag'] = 'noindex'
+        return pergjigja
+
+    # Parametrat e tjerë (kategoria, kërkimi) ruhen në lidhjet e faqeve
+    parametrat = request.GET.copy()
+    parametrat.pop('page', None)
+    parametrat.pop('pjese', None)
+    baza_qs = parametrat.urlencode()
+    return {
+        'lajmet': lajmet,
+        # 1 … 4 5 [6] 7 8 … 26
+        'faqet': paginator.get_elided_page_range(lajmet.number, on_each_side=2, on_ends=1),
+        'baza_qs': baza_qs + '&' if baza_qs else '',
+    }
+
+
 def faqja_kryesore(request):
     # Rregullon artikujt pa slug nese ka
     try:
@@ -39,23 +66,9 @@ def faqja_kryesore(request):
     if kategoria_id:
         lajmet_list = lajmet_list.filter(kategoria_id=kategoria_id)
 
-    paginator = Paginator(lajmet_list, LAJME_PER_FAQE)
-    lajmet = paginator.get_page(request.GET.get('page'))
-
-    # "Shiko më shumë lajme": vetëm kartat e faqes, që JavaScript-i t'i shtojë poshtë
-    if request.GET.get('pjese'):
-        pergjigja = render(request, 'lajmet/_kartat.html', {'lajmet': lajmet})
-        pergjigja['X-Faqja-Tjeter'] = lajmet.next_page_number() if lajmet.has_next() else ''
-        pergjigja['X-Robots-Tag'] = 'noindex'
-        return pergjigja
-
-    # Parametrat e tjerë (kategoria, kërkimi) ruhen në lidhjet e faqeve
-    parametrat = request.GET.copy()
-    parametrat.pop('page', None)
-    parametrat.pop('pjese', None)
-    baza_qs = parametrat.urlencode()
-    if baza_qs:
-        baza_qs += '&'
+    faqosja = _faqosja(request, lajmet_list, LAJME_PER_FAQE, 'lajmet/_kartat.html')
+    if isinstance(faqosja, HttpResponse):
+        return faqosja  # "Shiko më shumë lajme": vetëm kartat
 
     slider_lajmet = lajmet_list[:3] if not kategoria_id else []
     kategorite = Kategoria.objects.all()
@@ -84,10 +97,7 @@ def faqja_kryesore(request):
             )
 
     context = {
-        'lajmet': lajmet,
-        # 1 … 4 5 [6] 7 8 … 26
-        'faqet': paginator.get_elided_page_range(lajmet.number, on_each_side=2, on_ends=1),
-        'baza_qs': baza_qs,
+        **faqosja,
         'slider_lajmet': slider_lajmet,
         'kategorite': kategorite,
         'reklama': reklama,
@@ -166,12 +176,13 @@ def lajmet_sipas_etiketes(request, slug):
         .order_by('-data_publikimit')
     )
 
-    paginator = Paginator(lajmet_list, 12)
-    lajmet = paginator.get_page(request.GET.get('page'))
+    faqosja = _faqosja(request, lajmet_list, 12, 'lajmet/_kartat_etiketa.html')
+    if isinstance(faqosja, HttpResponse):
+        return faqosja  # "Shiko më shumë lajme": vetëm kartat
 
     context = {
+        **faqosja,
         'tag': tag,
-        'lajmet': lajmet,
         'kategorite': Kategoria.objects.all(),
     }
     return render(request, 'lajmet/etiketa.html', context)

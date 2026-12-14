@@ -7,7 +7,7 @@ from django.test import TestCase, Client
 
 from . import kuota
 from . import lajme_automatike as auto
-from .models import Artikull, AutopilotKuota, Kategoria
+from .models import Artikull, AutopilotKuota, Kategoria, Tag
 
 
 class PortalLajmeshTests(TestCase):
@@ -523,3 +523,45 @@ class FaqosjaTests(TestCase):
         self.assertIn(f'href="?kategoria={self.kat.id}&amp;page=13"', html)  # 78 artikuj = 13 faqe
         pjesa = self.client.get(f"/?kategoria={self.kat.id}&page=2&pjese=1").content.decode()
         self.assertNotIn(">Bota<", pjesa)
+
+
+class FaqosjaEtiketaTests(TestCase):
+    """Faqet e etiketave: i njëjti buton dhe të njëjtat lidhje si faqja kryesore."""
+
+    @classmethod
+    def setUpTestData(cls):
+        kat = Kategoria.objects.create(emri="Sport")
+        cls.tag = Tag.objects.create(emri="Futboll")
+        Artikull.objects.bulk_create([
+            Artikull(titulli=f"Ndeshja {i}", slug=f"ndeshja-{i}", permbajtja="<p>Tekst.</p>",
+                     kategoria=kat, data_publikimit=MESDITE - timedelta(minutes=i))
+            for i in range(200)
+        ])
+        cls.tag.artikuj.set(Artikull.objects.all())  # 200 artikuj = 17 faqe me nga 12
+        cls.url = f"/etiketa/{cls.tag.slug}/"
+
+    def test_url_e_etiketes(self):
+        from django.urls import reverse
+        self.assertEqual(reverse("lajmet_sipas_etiketes", args=[self.tag.slug]), self.url)
+
+    def test_butoni_dhe_lidhjet_e_shkurtra(self):
+        html = self.client.get(self.url + "?page=9").content.decode()
+        self.assertIn("Shiko më shumë lajme", html)
+        self.assertIn('data-url="?page=10&amp;pjese=1"', html)
+        nav = html[html.index('class="faqosja'):]
+        nav = nav[:nav.index("</nav>")]
+        for faqja in (1, 7, 8, 10, 11, 17):
+            self.assertIn(f'href="?page={faqja}"', nav)
+        for faqja in (2, 6, 12, 16):
+            self.assertNotIn(f'href="?page={faqja}"', nav)
+        self.assertEqual(nav.count("&hellip;"), 2)
+        self.assertNotIn("Shiko më shumë lajme</span>", self.client.get(self.url + "?page=17").content.decode())
+
+    def test_pjesa_kthen_vetem_kartat_e_etiketes(self):
+        r = self.client.get(self.url + "?page=2&pjese=1")
+        html = r.content.decode()
+        self.assertEqual(r["X-Faqja-Tjeter"], "3")
+        self.assertEqual(html.count('class="col-md-6 col-lg-4"'), 12)
+        self.assertIn("Ndeshja 12", html)
+        self.assertNotIn("<html", html)
+        self.assertEqual(self.client.get(self.url + "?page=17&pjese=1")["X-Faqja-Tjeter"], "")
